@@ -311,4 +311,31 @@ chk "legacy: skills remove changes only that skill" '"$B" skills alpha remove pd
 chk "doctor: legacy bots are not config-checked" '"$B" doctor alpha 2>&1 | grep -q "legacy bot (template legacy, role companion)"'
 [ $HAVE_PY = 1 ] && chk "list json carries legacy/template/role" '"$B" list --json | python3 -c "import json,sys; d={b[\"id\"]:b for b in json.load(sys.stdin)}; assert d[\"alpha\"][\"legacy\"] and d[\"alpha\"][\"template\"]==\"legacy\""'
 
+# ---- 0.5: Honcho / voice / vision features and defaults
+qc="$ip/config.yaml"
+chk "template features: honcho memory + per-bot honcho.json" 'grep -q "^  provider: .honcho." "$qc" && grep -q "\"workspace\": \"$iid\"" "$ip/honcho.json" && grep -q "\"aiPeer\": \"$iid\"" "$ip/honcho.json" && grep -q "\"peerName\": \"owner\"" "$ip/honcho.json" && [ "$(stat -c %a "$ip/honcho.json")" = 600 ]'
+chk "template features: Kokoro voice by presence" 'grep -q "^tts:" "$qc" && grep -q "voice: af_sky" "$qc" && grep -q "base_url: http://127.0.0.1:8880/v1" "$qc" && grep -q "^  auto_tts: true" "$qc"'
+chk "no whisper-stt here -> no stt block" '! grep -q "^stt:" "$qc"'
+chk "template features: Qwen3-VL vision" 'grep -q "^auxiliary:" "$qc" && grep -q "model: qwen3-vl-8b" "$qc" && grep -q "base_url: http://127.0.0.1:8091/v1" "$qc"'
+chk "registry features" '[ "$("$B" show "$iid" features.honcho)" = true ] && [ "$("$B" show "$iid" features.voice)" = af_sky ]'
+printf '#!/bin/sh\necho text\n' >"$HOME/.local/bin/whisper-stt"; chmod +x "$HOME/.local/bin/whisper-stt"
+"$B" create Romeo --no-honcho --voice am_adam --no-vision >/dev/null 2>&1; rid=$("$B" resolve romeo); rc="$HOME/.hermes/profiles/$rid/config.yaml"
+chk "CLI flags win: no honcho, voice am_adam + stt, no vision" '! grep -q "provider: .honcho" "$rc" && [ ! -e "$HOME/.hermes/profiles/$rid/honcho.json" ] && grep -q "voice: am_adam" "$rc" && grep -q "command: $HOME/.local/bin/whisper-stt {input_path} {language}" "$rc" && ! grep -q "^auxiliary:" "$rc"'
+"$B" features "$rid" --honcho --no-voice --vision >/dev/null 2>&1
+chk "bot features toggles (backed up)" 'grep -q "provider: .honcho" "$rc" && ! grep -q "^tts:\|^voice:\|^stt:" "$rc" && grep -q "qwen3-vl-8b" "$rc" && ls "$rc".bak-botcli-* >/dev/null 2>&1 && [ "$("$B" show "$rid" features.voice)" = "" ]'
+"$B" features "$rid" --no-vision >/dev/null 2>&1
+chk "features: vision off removes only the vision block" '! grep -q "qwen3-vl" "$rc" && grep -q "^model:" "$rc"'
+chk "features refused on legacy" '! "$B" features alpha --honcho >/dev/null 2>&1 && "$B" features alpha | grep -q legacy'
+"$B" defaults set role writer >/dev/null; "$B" defaults set vision false >/dev/null; "$B" defaults set kokoro_voice bf_emma >/dev/null
+chk "defaults file written 600" '[ "$(stat -c %a "$HOME/.config/bots/defaults.toml")" = 600 ] && grep -q "^vision = false" "$HOME/.config/bots/defaults.toml"'
+chk "defaults show sources" '"$B" defaults show | grep -q "role .*writer .*(defaults)" && "$B" defaults show | grep -q "honcho .*true .*(template)" && "$B" defaults show | grep -q "personality .*warm .*(built-in)"'
+chk "defaults set validates" '! "$B" defaults set role astronaut >/dev/null 2>&1 && ! "$B" defaults set honcho maybe >/dev/null 2>&1 && ! "$B" defaults set bogus 1 >/dev/null 2>&1'
+"$B" create Sierra >/dev/null 2>&1; sid=$("$B" resolve sierra); sc="$HOME/.hermes/profiles/$sid/config.yaml"
+chk "defaults apply (role writer, no vision, voice bf_emma)" '[ "$("$B" show "$sid" persona.role)" = writer ] && ! grep -q "^auxiliary:" "$sc" && grep -q "voice: bf_emma" "$sc"'
+"$B" create Tango --vision --role tutor >/dev/null 2>&1; tid=$("$B" resolve tango)
+chk "CLI beats defaults" '[ "$("$B" show "$tid" persona.role)" = tutor ] && grep -q "qwen3-vl-8b" "$HOME/.hermes/profiles/$tid/config.yaml"'
+ec="$HOME/.hermes/profiles/$nid/config.yaml"; e0=$(sha256sum <"$ec")
+"$B" create Echo >/dev/null 2>&1
+chk "finishing an older/cloned bot leaves its voice/vision config alone" '[ "$(sha256sum <"$ec")" = "$e0" ]'
+
 exit $fail

@@ -1,0 +1,16 @@
+# ~/.config/bots/defaults.toml : defaults for `bot create` on this host (edit: bot defaults edit / set KEY VALUE).
+# Precedence: CLI flags > this file > the template's TEMPLATE.toml > built-ins. Show the result: bot defaults show
+# The same keys also work in a [defaults] section of host.toml (this file wins).
+template = "default"
+role = "assistant"
+personality = "warm"
+presence = "neutral"
+group = "default"
+honcho = true            # Honcho memory, workspace/peer named by the bot id (host.toml [honcho])
+voice = true             # Kokoro TTS + whisper STT (host.toml [voice])
+kokoro_voice = ""        # e.g. "af_bella"; empty = by presence
+vision = true            # Qwen3-VL vision (host.toml [vision])
+autostart = false        # desktop autostart (ai-up)
+mood = false
+matrix = false           # `bot matrix add` right after create (asks for the password in your terminal)
+model_base_url = ""      # empty = host.toml [model] base_url

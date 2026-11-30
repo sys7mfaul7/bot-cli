@@ -47,3 +47,20 @@ lounge_config = ""
 
 [sync]
 manager = ""
+
+# Local services new bots are wired to (bot create --honcho/--voice/--vision, bot features).
+[honcho]
+base_url = "http://127.0.0.1:8000"
+# Name of your own (user) peer in Honcho; the bot's peer and workspace are its id.
+user_peer = "owner"
+
+[voice]
+tts_url = "http://127.0.0.1:8880/v1"
+tts_model = "kokoro"
+# Speech-to-text command (uses whisper-server on :8092 when it is up); empty or missing = no STT.
+stt_command = "~/.local/bin/whisper-stt"
+language = "en"
+
+[vision]
+url = "http://127.0.0.1:8091/v1"
+model = "qwen3-vl-8b"

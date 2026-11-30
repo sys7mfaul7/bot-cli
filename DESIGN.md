@@ -77,7 +77,7 @@ Mutating commands refuse to run from a bot's own tool process.
 
 | Command | Steps | Rollback |
 |---|---|---|
-| `create NAME [--role R] [--personality P] [--presence X] [--template T\|--from BOT\|--no-template] [--group G] [--avatar FILE] [--matrix] [--start-desktop] [--soul FILE] [--id ID]` | validate name/id/library entries; allocate a free vnc/cdp pair (registry + live listeners); write registry; `hermes profile create <id> --no-alias` (never `--clone-from`); render the template's `config.yaml`/`profile.yaml` (Hermes' own defaults kept as `*.hermes-default`, its `_config_version` carried over) or, with `--from`, copy only `config.yaml` + `skills/`; compose `SOUL.md` from role + personality + presence; `USER.md`/`MEMORY.md` starters; `.env.example` and an empty `.env` (600); set `terminal.command_wrapper`, `terminal.cwd`, `browser.cdp_url`, enable the sandbox plugin; create sandbox dirs; generic avatar + mood images; optional custom avatar, desktop start and Matrix step; refresh bars | on any failure the completed steps are undone in reverse (registry removed, new profile moved to the archive, empty sandbox dirs removed) |
+| `create NAME [--role R] [--personality P] [--presence X] [--template T\|--from BOT\|--no-template] [--group G] [--avatar FILE] [--matrix] [--start-desktop] [--honcho|--no-honcho] [--voice V|--no-voice] [--vision|--no-vision] [--soul FILE] [--id ID]` | validate name/id/library entries; allocate a free vnc/cdp pair (registry + live listeners); write registry; `hermes profile create <id> --no-alias` (never `--clone-from`); render the template's `config.yaml`/`profile.yaml` (Hermes' own defaults kept as `*.hermes-default`, its `_config_version` carried over) or, with `--from`, copy only `config.yaml` + `skills/`; compose `SOUL.md` from role + personality + presence; `USER.md`/`MEMORY.md` starters; `.env.example` and an empty `.env` (600); set `terminal.command_wrapper`, `terminal.cwd`, `browser.cdp_url`, enable the sandbox plugin; create sandbox dirs; generic avatar + mood images; optional custom avatar, desktop start and Matrix step; refresh bars | on any failure the completed steps are undone in reverse (registry removed, new profile moved to the archive, empty sandbox dirs removed) |
 | `provision BOT` | same as create's profile/sandbox/config steps for an existing entry (e.g. after `import`) | idempotent |
 | `delete BOT [--purge]` | refuse while the bot's Hermes process runs; revoke full access; stop desktop; **move** registry entry, profile, sandbox, desktop dirs and access state into `archive/<id>-<ts>/` with a `MANIFEST.tsv`; `--purge` needs the id typed back and then removes the archive | `bot restore ARCHIVE` moves everything back (refuses if any target exists) |
 | `rename BOT NEW` | registry `name`, old name to `aliases`, profile UI title (backup first) | edit back / backup file |
@@ -197,6 +197,18 @@ directory, `mv` over the original, keep the original mode. Each mutating command
   (token refreshes), `skills/.usage.json`, `skills/.curator_state`.
 * **Bundles.** `#bot-cli-bundle 1 KIND NAME`, then `@file MODE PATH` + base64 + `@end` per file;
   paths must be relative without `..`. Plain text so hosts without tar/gzip/python can use it.
+
+## 6c. Features and create defaults (0.5)
+
+Registry keys `features.honcho` (bool), `features.voice` (Kokoro voice name, empty = off), `features.vision` (bool).
+A key that is absent means "not managed": bot-cli never touches that part of the config (older bots, clones, legacy).
+`feat_apply` edits only whole top-level blocks of the profile `config.yaml` (`memory.provider`, `tts`, `voice`, `stt`,
+`auxiliary.vision`), each edit atomic with a timestamped backup; `honcho.json` is created only when missing
+(workspace = aiPeer = id, peerName = host `[honcho] user_peer`), never removed (turning Honcho off just unsets the provider).
+Values mirror the legacy bots' configs (read as reference only; `.env` never read).
+`pick KEY CLI TEMPLATE_DIR` resolves create options: CLI > `defaults.toml` (> host.toml `[defaults]`) > `TEMPLATE.toml`
+(`[features]` too) > built-ins (model_base_url falls back to host.toml `[model]`). `bot defaults set` validates keys,
+library names and booleans and writes `defaults.toml` mode 600 with a backup.
 
 ## 7. Central management and sync interface
 

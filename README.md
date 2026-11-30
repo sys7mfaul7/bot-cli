@@ -118,6 +118,33 @@ bot menu                              # bemenu picker: chat, desktop, access, ed
   their registry entry. `bot skills BOT add|remove` changes just the named skill.
   `bot manifest BOT [--out F]` / `bot manifest verify BOT F` re-check any time.
 
+## Memory, voice, vision and defaults (0.5)
+
+New bots are wired to the host's local services the way the older bots are:
+
+* **Honcho memory**: `memory.provider: honcho` plus a per-bot `honcho.json` (mode 600) whose workspace,
+  AI peer and host entry are the bot id. Your own peer name comes from `host.toml [honcho] user_peer`.
+  No keys are written; a local Honcho needs none.
+* **Voice**: Kokoro TTS (`[voice] tts_url`, default `:8880`) with a voice picked by presence or set
+  explicitly, plus whisper speech-to-text when `~/.local/bin/whisper-stt` exists.
+* **Vision**: `auxiliary.vision` pointed at Qwen3-VL (`[vision] url`, default `:8091`).
+
+Toggle per bot with `bot create NAME --honcho|--no-honcho --voice VOICE|--no-voice --vision|--no-vision`,
+later with `bot features BOT [same flags]` (config backed up first; legacy bots are refused).
+Bots created before 0.5 are left alone until you run `bot features` on them.
+
+Defaults for `bot create` live in `~/.config/bots/defaults.toml` (or a `[defaults]` section in `host.toml`;
+see `examples/defaults.toml.example`): template, role, personality, presence, group, honcho, voice,
+kokoro_voice, vision, autostart, mood, matrix, model_base_url. Precedence: CLI flag > defaults file >
+template `TEMPLATE.toml` > built-ins.
+
+```
+bot defaults show            # every key, its value and where it came from
+bot defaults set role technician
+bot defaults set kokoro_voice af_bella
+bot defaults edit
+```
+
 ## Front-ends
 
 * `bot waybar` - JSON for one Waybar custom module (all bots, no per-bot config). See `integrations/`.

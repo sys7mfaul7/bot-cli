@@ -7,3 +7,11 @@ description = "Clean local-model bot: sandboxed shell, own desktop browser, loca
 skills = ["hermes-agent", "computer-use", "blocked-page-recovery"]
 # Toolsets the baseline must keep (bot doctor warns when config.yaml disables one of them).
 toolsets = ["web", "browser", "terminal", "file", "computer_use", "skills"]
+# Features for new bots (CLI flags and ~/.config/bots/defaults.toml win over these):
+# Honcho memory (workspace/peer = bot id), Kokoro voice + whisper speech-to-text, Qwen3-VL vision.
+# kokoro_voice = "" picks one by presence (feminine af_bella, masculine am_michael, neutral af_sky).
+[features]
+honcho = true
+voice = true
+kokoro_voice = ""
+vision = true
