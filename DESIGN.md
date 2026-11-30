@@ -193,7 +193,7 @@ directory, `mv` over the original, keep the original mode. Each mutating command
   `state.db*`, `projects.db*`, `*.lock`, `logs/ cache/ audio_cache/ image_cache/ sessions/
   terminal-sessions/ runtime/ telemetry/ state/ plugin-update-checks/ source-checks/
   pending_messages/ cron/output/`, `processes.json`, model caches, `.hermes_history`,
-  `.skills_prompt_snapshot.json`, `channel_directory.json`, `mood.json` (live mood), `auth.json`
+  `.skills_prompt_snapshot.json`, `cron/ticker_*` (cron heartbeat), `channel_directory.json`, `mood.json` (live mood), `auth.json`
   (token refreshes), `skills/.usage.json`, `skills/.curator_state`.
 * **Bundles.** `#bot-cli-bundle 1 KIND NAME`, then `@file MODE PATH` + base64 + `@end` per file;
   paths must be relative without `..`. Plain text so hosts without tar/gzip/python can use it.

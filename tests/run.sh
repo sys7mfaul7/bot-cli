@@ -243,6 +243,7 @@ chk "AGENTS.md in the workspace" 'grep -q "Skills on demand" "$HOME/bots/$iid/wo
 chk "doctor: toolsets + display name ok" '"$B" doctor "$iid" 2>&1 | grep -q "baseline toolsets on" && "$B" doctor "$iid" 2>&1 | grep -q "Hermes display name Quebec"'
 "$B" rename "$iid" "Juliet" >/dev/null 2>&1
 chk "rename relabels Hermes (display_name, skin, alias)" 'grep -qx "display_name: '"'"'Juliet'"'"'" "$ip/profile.yaml" && grep -q "agent_name: '"'"'Juliet'"'"'" "$ip/skins/$iid.yaml" && grep -q -- "-p $iid" "$HOME/.local/bin/juliet"'
+chk "label is idempotent" '"$B" label "$iid" >/dev/null 2>&1 && [ "$(ls "$ip"/profile.yaml.bak-botcli-* 2>/dev/null | wc -l)" -le 1 ]'
 chk "rename backed up profile.yaml" 'ls "$ip"/profile.yaml.bak-botcli-* >/dev/null 2>&1'
 "$B" skills "$iid" add pdf >/dev/null 2>&1
 chk "skills add one" '"$B" skills "$iid" list | grep -q "/pdf$" && [ "$("$B" skills "$iid" count)" = 10 ]'
@@ -287,7 +288,7 @@ ad=$("$B" adopt alpha --role companion 2>&1)
 chk "adopt: verified unchanged" 'echo "$ad" | grep -q "verified: .* byte-for-byte unchanged" && [ "$(snap "$ap")" = "$a0" ] && [ "$(snap "$HOME/Pictures/alpha")" = "$p0" ]'
 chk "adopt: registry legacy/adopted/template/role" '[ "$("$B" show alpha legacy)" = true ] && [ "$("$B" show alpha adopted)" = true ] && [ "$("$B" show alpha template)" = legacy ] && [ "$("$B" show alpha persona.role)" = companion ]'
 chk "adopt: manifests kept, .env hashed not printed" 'm=$(ls "$HOME/.local/state/bot-cli/manifests/"alpha-*-before.sha256) && grep -q " \./\.env$" $m && ! grep -rq do-not-copy "$HOME/.local/state/bot-cli/manifests"'
-echo x >"$ap/state.db"; echo y >"$ap/logs/agent.log"; echo z >"$ap/sessions/s.json"
+mkdir -p "$ap/cron"; echo 1 >"$ap/cron/ticker_heartbeat"; echo x >"$ap/state.db"; echo y >"$ap/logs/agent.log"; echo z >"$ap/sessions/s.json"
 chk "manifest ignores volatile state" '"$B" manifest verify alpha "$(ls "$HOME/.local/state/bot-cli/manifests/"alpha-*-after.sha256)" >/dev/null'
 echo changed >>"$ap/memories/MEMORY.md"
 chk "manifest catches a real change" '"$B" manifest verify alpha "$(ls "$HOME/.local/state/bot-cli/manifests/"alpha-*-after.sha256)" | grep -q "changed .*memories/MEMORY.md"'

@@ -106,7 +106,9 @@ bot menu                              # bemenu picker: chat, desktop, access, ed
   missing (profile, skills, Hermes label, sandbox, generic images) and fills only that in.
 * **Names in Hermes.** `create`, `rename` and `provision` set `profile.yaml display_name`, a small
   bot-cli skin (`skins/<id>.yaml`: banner, reply label and agent name show the name; `display.skin`)
-  and a launcher alias (`ada` runs `hermes -p bot-xxxxxx`). herdr tabs use the name already.
+  and a launcher alias (`ada` runs `hermes -p bot-xxxxxx`); `bot label BOT` re-applies them. herdr tabs
+  use the name already. Hermes always prints the profile id in the prompt prefix and the banner's
+  `Profile:` line; it has no setting for those.
 * **Legacy bots.** `bot adopt oldbot --role companion` registers a bot without touching a single file:
   `legacy = true`, `adopted = true`, `template = "legacy"` (the role is informational). It writes
   sha256 manifests of the profile and picture folders before and after (volatile state such as

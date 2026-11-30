@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.4.0"
+BOT_VERSION="0.4.1"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -906,7 +906,7 @@ manifest_of() { # DIR -> "sha256  ./path" lines, sorted by path
       ! -name 'state.db*' ! -name 'projects.db*' ! -name '*.lock' ! -name 'gateway.lock*' ! -name gateway-starts.log \
       ! -name 'processes.json' ! -name 'models_dev_cache*' ! -name 'provider_models_cache*' ! -name .skills_prompt_snapshot.json \
       ! -name .hermes_history ! -name channel_directory.json ! -name mood.json ! -name auth.json ! -name '*.pyc' \
-      ! -path './skills/.usage.json' ! -path './skills/.curator_state' -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null)
+      ! -path './skills/.usage.json' ! -path './skills/.curator_state' ! -path './cron/ticker_*' -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null)
   (cd "$d" && find . \( "${a[@]}" -name __pycache__ \) -prune -o -type l -printf 'link  %p -> %l\n' 2>/dev/null | sort); }
 bot_manifest() { # uses R -> manifest text of the profile and picture dirs
   local id=${R[id]} pd a; printf '# bot-cli manifest %s %s %s\n' "$id" "$(date -u +%FT%TZ)" "${H[host]}"
@@ -952,6 +952,10 @@ cmd_adopt() {
   done
   refresh_bars; return 0
 }
+cmd_label() { # BOT : (re)write the Hermes display name, bot-cli skin and launcher alias from the registry name
+  need_id_arg "${1:-}"; [ "$DRY" = 1 ] || guard_mut; must_rec "$1"; legacy_guard "write the Hermes display name"
+  bot_label; [ "$DRY" = 1 ] || { txn_log label "$BID $(disp)"; info "$(disp) ($BID): Hermes display name, skin and launcher checked"; }
+  info "note: the Hermes prompt prefix and the banner's 'Profile:' line always show the profile id ($BID); Hermes has no setting for them"; }
 cmd_manifest() { # BOT [--out FILE] | verify BOT FILE
   if [ "${1:-}" = verify ]; then need_id_arg "${2:-}"; must_rec "$2"; [ -f "${3:-}" ] || die "usage: bot manifest verify BOT MANIFEST_FILE"
     local t; t=$(mktemp); bot_manifest >"$t"; local d; d=$(manifest_diff "$3" "$t"); rm -f "$t"
@@ -1618,6 +1622,7 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot adopt BOT|PROFILE... [--role R] [--name N]   keep a bot's files byte-for-byte; registry only
                                      (legacy = true, template = "legacy"; sha256 manifests before/after)
   bot manifest BOT [--out FILE] | verify BOT FILE  checksum manifest (volatile state excluded)
+  bot label BOT                      Hermes display_name + name skin + launcher alias (create/rename do it)
   bot library list [roles|personalities|presence|examples|templates] | show KIND NAME
   bot role list | show R | create NAME [--from R] [--skills a,b | --add a --remove b] [--summary T]
            | export R [--out FILE] | import FILE [--name N] [--replace]
@@ -1665,7 +1670,7 @@ main() {
     migrate) cmd_migrate "$@";; migrate-ids) cmd_migrate_ids "$@";; export) cmd_export "$@";; import) cmd_import "$@";;
     library|lib) cmd_library "$@";; template|templates) cmd_template "$@";; avatar) cmd_avatar "$@";; appearance|look) cmd_appearance "$@";;
     mood) cmd_mood "$@";; herdr) cmd_herdr "$@";;
-    adopt) cmd_adopt "$@";; manifest) cmd_manifest "$@";; role|roles) cmd_role "$@";; rebase) cmd_rebase "$@";;
+    adopt) cmd_adopt "$@";; label) cmd_label "$@";; manifest) cmd_manifest "$@";; role|roles) cmd_role "$@";; rebase) cmd_rebase "$@";;
     menu) cmd_menu;; waybar) cmd_waybar;; rows) cmd_rows;; services) cmd_services;; lock-all) cmd_lock_all;;
     version|--version) echo "bot $BOT_VERSION";; help|-h|--help) usage;;
     *) usage >&2; exit 2;;
