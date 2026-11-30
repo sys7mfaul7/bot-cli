@@ -117,6 +117,10 @@ directory, `mv` over the original, keep the original mode. Each mutating command
 * Mood / portrait tools: every registry id is a character; bots with `mood.enabled = true` get the
   generic SFW vocabulary (the twelve words in `library/appearance/moods.tsv`, each with a generic image),
   baseline picked from `persona.personality`. Hand-tuned characters keep their own tables.
+  Generic images are known by checksum (`avatars/generic/SHA256SUMS`): for a registry bot, a mood image
+  that is still generic yields to the bot's custom portrait/avatar (Hermes `assets/portrait.jpg`, then the
+  picture folder's avatar), so a new avatar shows everywhere before matching mood images exist; real
+  mood images always win. `bot avatar set` and `bot doctor` point at `bot appearance BOT --moods`.
 * Terminal multiplexer: `bot herdr sync` (see the table above). Portrait/status plugins detect a bot by
   its id in the pane's command line or by its display name / aliases in the tab label.
 * Window rules: match the window class pattern `<prefix>.hermes.[a-z0-9][a-z0-9_-]*` instead of naming

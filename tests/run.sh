@@ -128,7 +128,9 @@ chk "template_bot naming a bot is not cloned" 'echo "$io" | grep -q "cloning is 
 sed -i 's/^template_bot = .*/template_bot = "builtin"/' "$HT"
 # avatar set / reset
 cp "$ROOT/avatars/generic/masculine/moods/curious.png" "$T/custom.png"; printf 'x' >>"$T/custom.png"
-"$B" avatar set "$fid" "$T/custom.png" >/dev/null
+ao=$("$B" avatar set "$fid" "$T/custom.png" 2>&1)
+chk "avatar set hints that moods are still generic" 'echo "$ao" | grep -q "mood images for .* are still generic" && echo "$ao" | grep -q "bot appearance $fid --example N --moods"'
+chk "doctor flags custom avatar + generic moods" '"$B" doctor "$fid" 2>&1 | grep -q "custom avatar but [0-9]*/[0-9]* mood images are generic"'
 chk "avatar set" 'same "$T/custom.png" "$HOME/Pictures/$fid/avatar.png" && same "$T/custom.png" "$fp/assets/avatar.png" && [ "$("$B" show "$fid" ui.avatar)" = custom ]'
 chk "avatar set rejects non-image" '! "$B" avatar set "$fid" "$HT" >/dev/null 2>&1'
 "$B" avatar reset "$fid" >/dev/null

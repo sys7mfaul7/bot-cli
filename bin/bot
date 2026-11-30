@@ -439,6 +439,13 @@ hermes_assets_from() { # FILE : put an avatar image into the Hermes profile asse
     webp) if [ -n "$conv" ] && [ "$DRY" = 0 ]; then local tmp; tmp=$(mktemp --suffix=.png); "$conv" "$f" "$tmp" 2>/dev/null && hermes_assets_from "$tmp"; rm -f "$tmp"
           else warn "webp avatar: Hermes assets unchanged (no image converter found)"; fi;;
   esac; return 0; }
+generic_moods() { # uses R -> "N G" : top-level mood images and how many are still generic
+  local pd m f n=0 g=0; pd=$(pic_dir)
+  for m in "${MOODS[@]}"; do f=$(mood_file "$pd/moods" "$m") && { n=$((n+1)); is_generic "$f" && g=$((g+1)); }; done; echo "$n $g"; }
+moods_hint() { # uses R : after a custom avatar, say when the mood images are still generic placeholders
+  local ng; ng=$(generic_moods); [ "${ng#* }" -gt 0 ] || return 0
+  info "note: ${ng#* } of ${ng% *} mood images for $(disp) are still generic; portrait tools show your custom avatar instead until"
+  info "      you generate matching ones: bot appearance $BID --example N --moods   (or --prompt \"...\" --moods; list: bot appearance examples)"; }
 matrix_hint() { [ "${R[matrix.enabled]:-false}" = true ] && info "Matrix avatar: run in your own terminal: bot matrix avatar ${R[id]}"; return 0; }
 cmd_avatar() {
   local sub=${1:-}; shift || true
@@ -458,7 +465,7 @@ cmd_avatar() {
       [ "$f" = "$pd/avatar.$t" ] || place_img "$f" "$pd/avatar.$t"
       hermes_assets_from "$pd/avatar.$t"
       R[ui.avatar]=custom; save_rec; txn_log avatar "$BID set $pd/avatar.$t"
-      info "avatar for $(disp): $pd/avatar.$t (Hermes assets updated)"; matrix_hint;;
+      info "avatar for $(disp): $pd/avatar.$t (Hermes assets updated)"; moods_hint; matrix_hint;;
     reset) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local fl=(--reset); [ "${2:-}" = --moods ] && fl+=(--moods)
       install_generic "${fl[@]}"; R[ui.avatar]="generic:${R[persona.presence]:-neutral}"; save_rec; txn_log avatar "$BID reset ${fl[*]}"
       info "generic avatar restored for $(disp)$([ ${#fl[@]} = 2 ] && echo " (and the top-level mood images)"); replaced custom files were kept as *.bak-botcli-$TS"; matrix_hint;;
@@ -965,7 +972,9 @@ cmd_doctor() {
       [ -f "$cy" ] && { [ "$(yaml_get "$cy" browser cdp_url)" = "http://127.0.0.1:$c" ] && ok "browser.cdp_url :$c" || bad "browser.cdp_url != http://127.0.0.1:$c (bot apply $id)"; }
       ok "desktop $(desk_state) (vnc $v, cdp $c)"
     fi
-    if [ "${R[legacy]:-false}" != true ]; then local av; av=$(avatar_file "$(pic_dir)") && ok "avatar $av" || meh "no avatar (bot avatar init $id)"; fi
+    if [ "${R[legacy]:-false}" != true ]; then local av; av=$(avatar_file "$(pic_dir)") && ok "avatar $av" || meh "no avatar (bot avatar init $id)"
+      if [ -n "$av" ] && ! is_generic "$av"; then local ng; ng=$(generic_moods)
+        [ "${ng#* }" -gt 0 ] && meh "custom avatar but ${ng#* }/${ng% *} mood images are generic (portrait tools show the avatar meanwhile; bot appearance $id --example N --moods)"; fi; fi
   done
   info "integrations"
   local ba="$HOME/.local/share/bot-sandbox/botaccess.py"
