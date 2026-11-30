@@ -8,6 +8,7 @@ model:
   api_key: not-needed          # local OpenAI-compatible server; no real key
   context_length: {{CONTEXT_LENGTH}}
 display:
+  skin: {{ID}}                 # skins/{{ID}}.yaml: shows {{NAME}} in the banner and replies
   streaming: true
   memory_notifications: off
   final_response_markdown: strip
@@ -19,6 +20,15 @@ telemetry:
     enabled: false
     send: false
     offer_version: 2   # marks the telemetry question as answered so new bots do not ask
+# Baseline toolsets: web search, the desktop browser, terminal and file tools, computer use and
+# skills (list/view/manage) all stay on. hermes-cli is Hermes' full interactive set; do not trim
+# web, browser, terminal, file, computer_use or skills (bot doctor checks).
+platform_toolsets:
+  cli: [hermes-cli]
+skills:
+  # New skills come in on demand, with the owner's yes: the bot asks, then the owner runs
+  # `bot skills {{ID}} add NAME` (Hermes skills hub or bundled), or approves the install prompt.
+  disabled: []
 plugins:
   enabled:
     - bot-sandbox

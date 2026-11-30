@@ -1,0 +1,5 @@
+# Skills a new "researcher" bot gets on top of its template's baseline (Hermes bundled skill names,
+# or official/CATEGORY/NAME for Hermes optional skills). Add or drop single skills later with:
+#   bot skills BOT add|remove SKILL...     Change the role's list: bot role create researcher --from researcher --skills ...
+name = "researcher"
+skills = ["arxiv", "grounded-citations", "llm-wiki", "competitor-news-monitor", "pdf", "youtube-content"]

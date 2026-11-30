@@ -1,0 +1,5 @@
+# Skills a new "technician" bot gets on top of its template's baseline (Hermes bundled skill names,
+# or official/CATEGORY/NAME for Hermes optional skills). Add or drop single skills later with:
+#   bot skills BOT add|remove SKILL...     Change the role's list: bot role create technician --from technician --skills ...
+name = "technician"
+skills = ["systematic-debugging", "codebase-inspection", "github", "python-debugpy", "requesting-code-review", "test-driven-development"]

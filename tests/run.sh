@@ -25,6 +25,13 @@ X
 cat >"$HOME/.local/bin/hermes" <<'X'
 #!/bin/sh
 [ "$1" = --version ] && { echo "hermes stub"; exit 0; }
+P=""; [ "$1" = -p ] && { P=$2; shift 2; }
+A="$HOME/.hermes/hermes-agent"
+if [ "$1 $2" = "skills install" ]; then n=$3; d="$HOME/.hermes/profiles/$P/skills"
+  case "$n" in official/*) rel=${n#official/}; src="$A/optional-skills/$rel";; *) src=$(find "$A/skills" -type d -name "$n" | head -1); rel=${src#$A/skills/};; esac
+  [ -f "$src/SKILL.md" ] || { echo "not found: $n"; exit 1; }
+  mkdir -p "$d/$(dirname "$rel")" && cp -r "$src" "$d/$rel" && echo "${n##*/}:abc" >>"$d/.bundled_manifest"; exit 0; fi
+if [ "$1 $2" = "profile alias" ]; then printf '#!/bin/sh\nexec hermes -p %s "$@"\n' "$3" >"$HOME/.local/bin/$5"; chmod +x "$HOME/.local/bin/$5"; exit 0; fi
 if [ "$1 $2" = "profile create" ]; then n=$3; d="$HOME/.hermes/profiles/$n"; mkdir -p "$d"
   case " $* " in *" --clone-from "*) src=$(printf '%s\n' "$@" | awk 'p{print;exit} /--clone-from/{p=1}'); cp "$HOME/.hermes/profiles/$src/config.yaml" "$d/"; cp "$HOME/.hermes/profiles/$src/SOUL.md" "$d/" 2>/dev/null; cp -r "$HOME/.hermes/profiles/$src/skills" "$d/";;
   *) printf 'model:\n  provider: x\n_config_version: 7\n' >"$d/config.yaml"; printf 'description: x\n' >"$d/profile.yaml";; esac; exit 0; fi
@@ -35,6 +42,11 @@ cat >"$HOME/.local/bin/bot-access" <<'X'
 echo "bot-access $*"
 X
 chmod +x "$HOME/.local/bin/"*
+# a small fake Hermes skill tree: the template baseline, every role's skills, an Apple skill and one optional skill
+HA="$HOME/.hermes/hermes-agent"; mksk() { mkdir -p "$HA/$1" && printf -- '---\nname: %s\n---\n' "${1##*/}" >"$HA/$1/SKILL.md"; }
+for s in autonomous-ai-agents/hermes-agent autonomous-ai-agents/computer-use web/blocked-page-recovery apple/apple-notes; do mksk "skills/$s"; done
+for s in $(cat "$ROOT"/library/roles/*.toml | sed -n 's/^skills = \[\(.*\)\]/\1/p' | tr -d '" ' | tr ',' '\n' | sort -u); do mksk "skills/misc/$s"; done
+mksk optional-skills/research/searxng-search
 mkdir -p "$HOME/.local/share/bot-sandbox/plugin"; echo x >"$HOME/.local/share/bot-sandbox/plugin/plugin.yaml"
 
 out=$("$B" migrate --dry-run 2>&1); chk "migrate dry-run finds 2" 'echo "$out" | grep -q "2 bot(s) found"'
@@ -78,7 +90,8 @@ chk "skills cloned" '"$B" skills "$nid" list | grep -q web/search'
 chk "doctor clean after create" '"$B" doctor "$nid" >/dev/null 2>&1'
 "$B" create "Delta" --no-template >/dev/null 2>&1; did=$("$B" resolve delta)
 chk "no-template create adds terminal section" 'grep -q "^terminal:" "$HOME/.hermes/profiles/$did/config.yaml" && grep -q "^    - bot-sandbox" "$HOME/.hermes/profiles/$did/config.yaml"'
-chk "duplicate name refused" '! "$B" create Delta --no-template >/dev/null 2>&1'
+n0=$(ls "$HOME/.config/bots/bots.d" | wc -l); out=$("$B" create Delta --no-template 2>&1)
+chk "existing name is finished, not duplicated" '[ "$(ls "$HOME/.config/bots/bots.d" | wc -l)" = "$n0" ] && echo "$out" | grep -q "exists: checking what is missing"'
 
 "$B" rename "$nid" "Echo" >/dev/null
 chk "rename keeps id + alias" '[ "$("$B" resolve echo)" = "$nid" ] && [ "$("$B" resolve "carol two")" = "$nid" ] && [ -d "$HOME/bots/$nid" ]'
@@ -214,5 +227,87 @@ chk "herdr --run starts the bot chat in its pane" 'grep -q "pane run w[0-9]*:p1 
 nt=$(wc -l <"$HD/tabs"); ho2=$("$B" herdr sync 2>&1)
 chk "herdr sync is idempotent" '[ "$(wc -l <"$HD/tabs")" = "$nt" ] && echo "$ho2" | grep -q "0 created"'
 chk "herdr never closes anything" '! grep -q "close\|stop\|kill" "$HD/log"'
+
+# ---- 0.4: roles -> minimal skills, Hermes display name, legacy adoption, templates
+"$B" create "Quebec" --role technician --presence neutral >/dev/null 2>&1 || no "quebec create exit"
+iid=$("$B" resolve quebec); ip="$HOME/.hermes/profiles/$iid"
+want="blocked-page-recovery codebase-inspection computer-use github hermes-agent python-debugpy requesting-code-review systematic-debugging test-driven-development"
+chk "new bot gets template baseline + role skills only" '[ "$("$B" skills "$iid" list | sed "s|.*/||" | sort | tr "\n" " " | sed "s/ $//")" = "$want" ]'
+chk "no Apple skills in the baseline" '! "$B" skills "$iid" list | grep -q apple'
+chk "Hermes display_name = name" 'grep -qx "display_name: '"'"'Quebec'"'"'" "$ip/profile.yaml"'
+chk "skin shows the name" 'grep -q "agent_name: '"'"'Quebec'"'"'" "$ip/skins/$iid.yaml" && grep -q "^  skin: $iid" "$ip/config.yaml"'
+chk "launcher alias quebec -> hermes -p id" 'grep -q -- "-p $iid" "$HOME/.local/bin/quebec"'
+chk "template baseline toolsets in config" 'grep -q "^platform_toolsets:" "$ip/config.yaml" && grep -q "cli: \[hermes-cli\]" "$ip/config.yaml"'
+chk "SOUL has the skills-on-demand rule" 'grep -q "Skills on demand" "$ip/SOUL.md" && grep -q "bot skills $iid add SKILL" "$ip/SOUL.md"'
+chk "AGENTS.md in the workspace" 'grep -q "Skills on demand" "$HOME/bots/$iid/workspace/AGENTS.md"'
+chk "doctor: toolsets + display name ok" '"$B" doctor "$iid" 2>&1 | grep -q "baseline toolsets on" && "$B" doctor "$iid" 2>&1 | grep -q "Hermes display name Quebec"'
+"$B" rename "$iid" "Juliet" >/dev/null 2>&1
+chk "rename relabels Hermes (display_name, skin, alias)" 'grep -qx "display_name: '"'"'Juliet'"'"'" "$ip/profile.yaml" && grep -q "agent_name: '"'"'Juliet'"'"'" "$ip/skins/$iid.yaml" && grep -q -- "-p $iid" "$HOME/.local/bin/juliet"'
+chk "rename backed up profile.yaml" 'ls "$ip"/profile.yaml.bak-botcli-* >/dev/null 2>&1'
+"$B" skills "$iid" add pdf >/dev/null 2>&1
+chk "skills add one" '"$B" skills "$iid" list | grep -q "/pdf$" && [ "$("$B" skills "$iid" count)" = 10 ]'
+"$B" skills "$iid" remove pdf github >/dev/null 2>&1
+chk "skills remove two (archived)" '! "$B" skills "$iid" list | grep -q "/pdf$\|/github$" && ls "$HOME/.local/share/bot-cli/archive/skills" | grep -q "$iid-github"'
+chk "skills add unknown fails" '! "$B" skills "$iid" add no-such-skill >/dev/null 2>&1'
+chk "skills add official" '"$B" skills "$iid" add official/research/searxng-search >/dev/null 2>&1 && "$B" skills "$iid" list | grep -q searxng-search'
+chk "skills diff shows the missing role skill" '"$B" skills "$iid" diff | grep -q "missing.*github"'
+"$B" create "Juliet" --role technician >/dev/null 2>&1
+chk "create on an existing bot finishes it (github back)" '"$B" skills "$iid" list | grep -q "/github$" && [ "$(ls "$HOME/.config/bots/bots.d" | grep -c "$iid")" = 1 ]'
+chk "skills catalog" '"$B" skills catalog searx | grep -q "official/research/searxng-search"'
+
+chk "role list shows skill counts" '"$B" role list | grep -q "technician .*6 skills"'
+chk "role create validates skills" '! "$B" role create ops --skills github,no-such-skill >/dev/null 2>&1'
+"$B" role create ops --from technician --add pdf --remove github --summary "Ops helper" >/dev/null 2>&1
+chk "role create from + add/remove" 'grep -q "\"pdf\"" "$HOME/.config/bots/library/roles/ops.toml" && ! grep -q "\"github\"" "$HOME/.config/bots/library/roles/ops.toml" && grep -q "summary: Ops helper" "$HOME/.config/bots/library/roles/ops.md"'
+"$B" role export ops --out "$T/ops.role.md" >/dev/null
+sed -i 's/^summary: .*/summary: Imported ops/' "$T/ops.role.md"; "$B" role import "$T/ops.role.md" --name ops2 >/dev/null 2>&1
+chk "role export/import round trip" '[ "$(sed -n "s/^skills = //p" "$HOME/.config/bots/library/roles/ops2.toml")" = "$(sed -n "s/^skills = //p" "$HOME/.config/bots/library/roles/ops.toml")" ] && "$B" role show ops2 | grep -q "Imported ops"'
+"$B" create "Kilo" --role ops >/dev/null 2>&1; kid=$("$B" resolve kilo)
+chk "create with a custom role" '"$B" skills "$kid" list | grep -q "/pdf$" && ! "$B" skills "$kid" list | grep -q "/github$"'
+
+"$B" template create fromalpha --from-bot alpha >/dev/null 2>&1
+chk "template from a bot: placeholders, no secrets" '[ -f "$HOME/.config/bots/templates/hermes/fromalpha/config.yaml.tmpl" ] && grep -q "{{WRAPPER}}" "$HOME/.config/bots/templates/hermes/fromalpha/config.yaml.tmpl" && ! grep -rq do-not-copy "$HOME/.config/bots/templates/hermes/fromalpha"'
+"$B" template export default --out "$T/def.botcli-template" >/dev/null 2>&1
+chk "template export has no .env or memories" 'grep -q "^@file .* config.yaml.tmpl$" "$T/def.botcli-template" && ! grep -q "^@file .* \.env$\|^@file .* memories/" "$T/def.botcli-template"'
+"$B" template import "$T/def.botcli-template" --name imported >/dev/null 2>&1
+chk "template import round trip" 'same "$HOME/.config/bots/templates/hermes/imported/SOUL.md.tmpl" "$ROOT/templates/hermes/default/SOUL.md.tmpl" && grep -q "^name = \"imported\"" "$HOME/.config/bots/templates/hermes/imported/TEMPLATE.toml"'
+printf '#bot-cli-bundle 1 template evil\n@file 644 ../x\nAAAA\n@end\n' >"$T/evil.botcli-template"
+chk "template import refuses ../ paths" '! "$B" template import "$T/evil.botcli-template" >/dev/null 2>&1 && [ ! -e "$HOME/.config/bots/templates/hermes/x" ]'
+chk "template show lists baseline skills" '"$B" template show default | grep -q "baseline skills: hermes-agent computer-use blocked-page-recovery"'
+
+# rebase dry-run changes nothing
+snap() { (cd "$1" && find . -type f ! -name "*.bak-botcli-*" -print0 | sort -z | xargs -0 sha256sum) | sha256sum; }
+s0=$(snap "$ip"); rb=$("$B" --dry-run template apply "$iid" --role assistant --prune 2>&1)
+chk "rebase dry-run plans skills + changes nothing" 'echo "$rb" | grep -q "would add pdf" && echo "$rb" | grep -q "archive .*github" && [ "$(snap "$ip")" = "$s0" ]'
+
+# legacy adoption: alpha (registered by migrate) and golf (an unregistered profile)
+ap="$HOME/.hermes/profiles/alpha"; mkdir -p "$ap/logs" "$ap/sessions"; echo a >"$ap/memories/MEMORY.md"
+a0=$(snap "$ap"); p0=$(snap "$HOME/Pictures/alpha")
+ad=$("$B" adopt alpha --role companion 2>&1)
+chk "adopt: verified unchanged" 'echo "$ad" | grep -q "verified: .* byte-for-byte unchanged" && [ "$(snap "$ap")" = "$a0" ] && [ "$(snap "$HOME/Pictures/alpha")" = "$p0" ]'
+chk "adopt: registry legacy/adopted/template/role" '[ "$("$B" show alpha legacy)" = true ] && [ "$("$B" show alpha adopted)" = true ] && [ "$("$B" show alpha template)" = legacy ] && [ "$("$B" show alpha persona.role)" = companion ]'
+chk "adopt: manifests kept, .env hashed not printed" 'm=$(ls "$HOME/.local/state/bot-cli/manifests/"alpha-*-before.sha256) && grep -q " \./\.env$" $m && ! grep -rq do-not-copy "$HOME/.local/state/bot-cli/manifests"'
+echo x >"$ap/state.db"; echo y >"$ap/logs/agent.log"; echo z >"$ap/sessions/s.json"
+chk "manifest ignores volatile state" '"$B" manifest verify alpha "$(ls "$HOME/.local/state/bot-cli/manifests/"alpha-*-after.sha256)" >/dev/null'
+echo changed >>"$ap/memories/MEMORY.md"
+chk "manifest catches a real change" '"$B" manifest verify alpha "$(ls "$HOME/.local/state/bot-cli/manifests/"alpha-*-after.sha256)" | grep -q "changed .*memories/MEMORY.md"'
+echo a >"$ap/memories/MEMORY.md"
+mkprof golf 9339 Golf; g0=$(snap "$HOME/.hermes/profiles/golf")
+chk "adopt an unregistered profile" '"$B" adopt golf >/dev/null 2>&1 && [ "$("$B" show golf template)" = legacy ] && [ "$(snap "$HOME/.hermes/profiles/golf")" = "$g0" ]'
+a1=$(snap "$ap")
+chk "legacy: avatar set refused" '! "$B" avatar set alpha "$ROOT/avatars/generic/neutral/avatar.png" >/dev/null 2>&1'
+chk "legacy: avatar reset/init/sync refused" '! "$B" avatar reset alpha >/dev/null 2>&1 && ! "$B" avatar init alpha >/dev/null 2>&1 && ! "$B" avatar sync alpha >/dev/null 2>&1'
+chk "legacy: appearance refused" '! "$B" appearance alpha --example 1 >/dev/null 2>&1'
+chk "legacy: mood refused" '! "$B" mood alpha off >/dev/null 2>&1'
+chk "legacy: skills sync / template apply / provision refused" '! "$B" skills alpha sync >/dev/null 2>&1 && ! "$B" template apply alpha >/dev/null 2>&1 && ! "$B" provision alpha >/dev/null 2>&1'
+chk "legacy: create NAME refuses to finish it" '! "$B" create Alpha >/dev/null 2>&1'
+"$B" apply >/dev/null 2>&1; "$B" rename alpha "Alfa" >/dev/null 2>&1
+chk "legacy: apply + rename leave files alone" '[ "$(snap "$ap")" = "$a1" ] && [ "$("$B" show alpha name)" = Alfa ]'
+chk "legacy: --force-legacy lets mood through" '"$B" --force-legacy mood alpha off >/dev/null 2>&1 && [ "$("$B" show alpha mood.enabled)" = false ]'
+m1=$(mktemp); "$B" manifest alpha --out "$m1" >/dev/null; "$B" skills alpha add pdf >/dev/null 2>&1
+chk "legacy: skills add changes only that skill" '[ -z "$("$B" manifest verify alpha "$m1" | grep -v "skills/misc/pdf/\|skills/.bundled_manifest\|differs from")" ] && "$B" skills alpha list | grep -q "/pdf$"'
+chk "legacy: skills remove changes only that skill" '"$B" skills alpha remove pdf >/dev/null 2>&1 && [ -z "$("$B" manifest verify alpha "$m1" | grep -v "skills/.bundled_manifest\|differs from")" ]'
+chk "doctor: legacy bots are not config-checked" '"$B" doctor alpha 2>&1 | grep -q "legacy bot (template legacy, role companion)"'
+[ $HAVE_PY = 1 ] && chk "list json carries legacy/template/role" '"$B" list --json | python3 -c "import json,sys; d={b[\"id\"]:b for b in json.load(sys.stdin)}; assert d[\"alpha\"][\"legacy\"] and d[\"alpha\"][\"template\"]==\"legacy\""'
 
 exit $fail

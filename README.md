@@ -82,6 +82,40 @@ bot menu                              # bemenu picker: chat, desktop, access, ed
 | mood/portrait scripts that read `~/Pictures/<id>/moods` | yes, via the folder layout | per-bot mood tables |
 | Matrix avatar | `bot matrix avatar BOT` (you run it; uses the bot's own token) | central manager |
 
+## Roles, skills, templates and legacy bots (0.4)
+
+* **Minimal skills.** A new bot is created with `hermes profile create --no-skills` and then gets only
+  its template's baseline (`TEMPLATE.toml skills`: `hermes-agent`, `computer-use`,
+  `blocked-page-recovery`) plus its role's list (`library/roles/<role>.toml`), not every bundled
+  skill. Apple-only skills are not in any baseline. Change single skills any time:
+  `bot skills BOT add|remove SKILL...` (Hermes bundled names, `official/CATEGORY/NAME` for optional
+  ones, or a folder with `SKILL.md`); `bot skills BOT diff` / `sync [--prune]` compare with the
+  template + role set; `bot skills catalog [TEXT]` lists what Hermes ships.
+* **Baseline tools.** Every template keeps web search, the desktop browser, terminal and file tools,
+  computer use and skills on (`platform_toolsets: cli: [hermes-cli]`; `bot doctor` warns if one is
+  disabled). SOUL.md and the workspace `AGENTS.md` carry the rule for skills on demand: the bot names
+  the skill and asks first; after a yes the owner runs `bot skills BOT add SKILL`.
+* **Roles.** `bot role list|show|create|export|import`: `create ops --from technician --add pdf
+  --remove github`, skill names are checked against the local Hermes install. A role travels as one
+  Markdown file (`bot role export R --out r.role.md`).
+* **Templates.** `bot template list|show|create|export|import|apply`: `create NAME --from-bot BOT`
+  turns a bot into a template (placeholders for ids/ports, its skill list; never `.env`, memories or
+  sessions); `export` writes a portable text bundle (no tar needed; `.tar.gz` when `tar` exists);
+  `apply BOT --template T --role R [--prune]` rebases a bot (try it with `--dry-run`).
+* **Finishing.** `bot create NAME --template T --role R` on a bot that already exists checks what is
+  missing (profile, skills, Hermes label, sandbox, generic images) and fills only that in.
+* **Names in Hermes.** `create`, `rename` and `provision` set `profile.yaml display_name`, a small
+  bot-cli skin (`skins/<id>.yaml`: banner, reply label and agent name show the name; `display.skin`)
+  and a launcher alias (`ada` runs `hermes -p bot-xxxxxx`). herdr tabs use the name already.
+* **Legacy bots.** `bot adopt oldbot --role companion` registers a bot without touching a single file:
+  `legacy = true`, `adopted = true`, `template = "legacy"` (the role is informational). It writes
+  sha256 manifests of the profile and picture folders before and after (volatile state such as
+  `state.db`, logs, caches and sessions excluded; `.env` is hashed, never read out) and reports
+  "byte-for-byte unchanged". Template apply, skills sync, avatar set/reset/init/sync, appearance and
+  mood refuse legacy bots unless `--force-legacy` is given; `bot apply` and `bot rename` only touch
+  their registry entry. `bot skills BOT add|remove` changes just the named skill.
+  `bot manifest BOT [--out F]` / `bot manifest verify BOT F` re-check any time.
+
 ## Front-ends
 
 * `bot waybar` - JSON for one Waybar custom module (all bots, no per-bot config). See `integrations/`.

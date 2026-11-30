@@ -1,0 +1,5 @@
+# Skills a new "tutor" bot gets on top of its template's baseline (Hermes bundled skill names,
+# or official/CATEGORY/NAME for Hermes optional skills). Add or drop single skills later with:
+#   bot skills BOT add|remove SKILL...     Change the role's list: bot role create tutor --from tutor --skills ...
+name = "tutor"
+skills = ["grounded-citations", "arxiv", "pdf", "youtube-content"]

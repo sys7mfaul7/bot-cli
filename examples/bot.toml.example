@@ -6,13 +6,14 @@ aliases = ["ada-old"]
 description = "Research helper"
 group = "lab"
 enabled = true
-legacy = false               # true = adopted by `bot migrate` with its old name as id
+legacy = false               # true = adopted (bot adopt / bot migrate): bot-cli never rewrites its files
+adopted = false              # set by bot adopt
 origin_host = "example-host"
 managed_by = "local"         # or the central manager's id once one owns this entry
 revision = 3                 # bumped on every write; import keeps the higher revision
 created = "2026-01-01T00:00:00Z"
 updated = "2026-01-02T00:00:00Z"
-template = "bot-0a0a0a"      # bot it was cloned from (config + skills), if any
+template = "builtin:default" # builtin:NAME | bot:ID (cloned) | hermes-default | legacy (= apply no template)
 
 [profile]
 hermes = "bot-3f9a1c"

@@ -19,7 +19,7 @@ deps() {
   local miss=0 c
   say "host: $(host)   user: $(id -un)   prefix: $PREFIX"
   [ "${BASH_VERSINFO[0]}" -ge 4 ] && say "  ok    bash ${BASH_VERSION}" || { say "  FAIL  bash >= 4 needed"; miss=1; }
-  for c in awk sed grep sort cut tr od sha256sum stat readlink mktemp find; do
+  for c in awk sed grep sort cut tr od sha256sum stat readlink mktemp find xargs base64; do
     command -v $c >/dev/null 2>&1 && say "  ok    $c" || { say "  FAIL  $c (required)"; miss=1; }; done
   local opt=("hermes:Hermes agent CLI (bot create/provision)" "bemenu:bot menu" "foot:terminal for bot menu actions"
              "bot-desktop:per-bot headless desktop helper" "bot-access:sandbox/full-access helper"

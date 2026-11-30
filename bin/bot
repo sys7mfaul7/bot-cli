@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.3.0"
+BOT_VERSION="0.4.0"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -21,7 +21,7 @@ TPL_DIR="${BOT_TEMPLATE_DIR:-$ROOT_DIR/templates}"
 LIB_DIR="${BOT_LIBRARY_DIR:-$ROOT_DIR/library}"
 AV_DIR="${BOT_AVATAR_DIR:-$ROOT_DIR/avatars}"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
-DRY=0; YES=0; JSON=0
+DRY=0; YES=0; JSON=0; FORCE_LEGACY=0
 export PATH="$BIN:$HOME/.guix-profile/bin:/run/current-system/profile/bin:$PATH"
 
 die()  { printf 'bot: %s\n' "$*" >&2; exit 1; }
@@ -85,9 +85,9 @@ sbdir() { printf '%s/%s' "${H[bots_root]}" "$1"; }
 # ---------------------------------------------------------------- registry record I/O
 declare -A R=()
 ARR_KEYS=" aliases ui.picture_aliases "
-BOOL_KEYS=" enabled legacy sandbox.enabled desktop.enabled desktop.autostart matrix.enabled mood.enabled "
+BOOL_KEYS=" enabled legacy adopted sandbox.enabled desktop.enabled desktop.autostart matrix.enabled mood.enabled "
 INT_KEYS=" schema revision desktop.vnc desktop.cdp "
-ORDER=(schema id name aliases description group enabled legacy origin_host managed_by revision created updated template
+ORDER=(schema id name aliases description group enabled legacy adopted origin_host managed_by revision created updated template
        profile.hermes model.preset model.base_url
        persona.role persona.personality persona.presence
        sandbox.enabled
@@ -207,16 +207,17 @@ cmd_list() {
     [ -n "$group" ] && [ "${R[group]:-default}" != "$group" ] && continue
     case "$with" in "") ;; sandbox|desktop|matrix|mood) [ "${R[$with.enabled]:-false}" = true ] || continue;;
       autostart) [ "${R[desktop.enabled]:-false}" = true ] && [ "${R[desktop.autostart]:-false}" = true ] || continue;;
-      *) die "--with: sandbox|desktop|matrix|mood|autostart";; esac
+      legacy) is_legacy || continue;;
+      *) die "--with: sandbox|desktop|matrix|mood|autostart|legacy";; esac
     local a acc ds; a=$(access_state "$id"); case "$a" in sandbox) acc=sandbox;; *) acc="FULL $(fmt_dur "${a#full }")";; esac
     ds=$(desk_state)
     case "$fmt" in
       ids) printf '%s\n' "$id";;
       tsv) printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(disp)" "${R[group]:-default}" "${R[enabled]:-true}" "$acc" "$ds" "${R[desktop.vnc]:-}" "${R[desktop.cdp]:-}" "${R[matrix.enabled]:-false}";;
       json) [ $first = 1 ] || printf ','; first=0
-            printf '{"id":%s,"name":%s,"group":%s,"enabled":%s,"access":%s,"desktop":%s,"vnc":%s,"cdp":%s,"matrix":%s,"revision":%s}' \
+            printf '{"id":%s,"name":%s,"group":%s,"enabled":%s,"access":%s,"desktop":%s,"vnc":%s,"cdp":%s,"matrix":%s,"legacy":%s,"template":%s,"role":%s,"revision":%s}' \
               "$(jstr "$id")" "$(jstr "$(disp)")" "$(jstr "${R[group]:-default}")" "${R[enabled]:-true}" "$(jstr "$acc")" "$(jstr "$ds")" \
-              "${R[desktop.vnc]:-null}" "${R[desktop.cdp]:-null}" "${R[matrix.enabled]:-false}" "${R[revision]:-0}";;
+              "${R[desktop.vnc]:-null}" "${R[desktop.cdp]:-null}" "${R[matrix.enabled]:-false}" "$(is_legacy && echo true || echo false)" "$(jstr "${R[template]:-}")" "$(jstr "${R[persona.role]:-}")" "${R[revision]:-0}";;
       *) printf '%-12s %-10s %-10s %-4s %-14s %-8s %-11s %s\n' "$id" "$(disp)" "${R[group]:-default}" "$([ "${R[enabled]:-true}" = true ] && echo yes || echo no)" \
             "$acc" "$ds" "${R[desktop.vnc]:-}/${R[desktop.cdp]:-}" "$([ "${R[matrix.enabled]:-false}" = true ] && echo "${R[matrix.mxid]:-on}" || echo -)";;
     esac
@@ -313,6 +314,7 @@ hermes_ok() { local h; h=$(command -v "${H[cmd.hermes]}") || return 1; "$h" --ve
 # ---------------------------------------------------------------- apply registry -> profile + sandbox
 apply_profile() { # uses R ; edits config.yaml keys that bind the bot to its sandbox/desktop
   local id=${R[id]} p; p=$(pdir "$id"); local cy="$p/config.yaml"
+  if is_legacy && [ "$FORCE_LEGACY" != 1 ]; then info "$id: legacy bot, config.yaml left exactly as it is (--force-legacy to apply)"; return 0; fi
   [ -f "$cy" ] || { warn "$id: no $cy (skipping profile apply)"; return 0; }
   local want_wrap="$BIN/${H[cmd.sandbox_exec]} $id" want_cwd; want_cwd="$(sbdir "$id")/workspace"
   if [ "${R[sandbox.enabled]:-true}" = true ]; then
@@ -382,20 +384,6 @@ cmd_library() {
     *) die "usage: bot library list [KIND...] | show KIND NAME | path";;
   esac
 }
-cmd_template() {
-  local sub=${1:-list}; shift || true
-  case "$sub" in
-    list) cmd_library list templates;;
-    show) local d; d=$(tpl_path "${1:-default}") || die "no template '${1:-default}'"; info "$d"; (cd "$d" && find . -type f | sort | sed 's|^\./|  |');;
-    init) guard_mut; local n=${1:-}; [[ "$n" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "usage: bot template init NAME [--from TEMPLATE]"
-      local from=default; [ "${2:-}" = --from ] && from=${3:-default}
-      local s; s=$(tpl_path "$from") || die "no template '$from'"; local d="$CFG/templates/hermes/$n"; [ -e "$d" ] && die "$d exists"
-      mkdir -p "$d" && cp -r "$s/." "$d/" && sed -i "s/^name = .*/name = \"$n\"/" "$d/TEMPLATE.toml" 2>/dev/null
-      info "copied '$from' to $d - edit the files there, then: bot create NAME --template $n (or set template_bot = \"builtin:$n\" in host.toml)";;
-    *) die "usage: bot template list | show [NAME] | init NAME [--from TEMPLATE]";;
-  esac
-}
-
 # ---------------------------------------------------------------- avatars
 MOODS=(adoring tender playful wistful longing pouty curious hurt annoyed jealous sad angry)
 pic_dir() { printf '%s/%s' "${H[pictures]}" "${R[ui.character]:-${R[id]}}"; }
@@ -458,7 +446,7 @@ cmd_avatar() {
       for m in "${MOODS[@]}"; do f=$(mood_file "$pd/moods" "$m") && { n=$((n+1)); is_generic "$f" && g=$((g+1)); }; done
       info "  moods: $n/${#MOODS[@]} top-level mood images in $pd/moods ($g generic)"
       [ "${R[matrix.enabled]:-false}" = true ] && info "  matrix: ${R[matrix.mxid]:-on} (avatar upload: bot matrix avatar $BID)";;
-    set) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local f=${2:-}; [ -f "$f" ] || die "usage: bot avatar set BOT IMAGE_FILE"
+    set) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; legacy_guard "replace avatar images"; local f=${2:-}; [ -f "$f" ] || die "usage: bot avatar set BOT IMAGE_FILE"
       local t; t=$(img_type "$f") || die "$f is not a PNG, JPEG or WebP image"
       local pd old; pd=$(pic_dir); f=$(readlink -f "$f")
       old=$(avatar_file "$pd") && [ "$old" != "$pd/avatar.$t" ] && [ "$old" != "$f" ] && retire_img "$old"
@@ -466,12 +454,12 @@ cmd_avatar() {
       hermes_assets_from "$pd/avatar.$t"
       R[ui.avatar]=custom; save_rec; txn_log avatar "$BID set $pd/avatar.$t"
       info "avatar for $(disp): $pd/avatar.$t (Hermes assets updated)"; moods_hint; matrix_hint;;
-    reset) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local fl=(--reset); [ "${2:-}" = --moods ] && fl+=(--moods)
+    reset) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; legacy_guard "reset avatar images"; local fl=(--reset); [ "${2:-}" = --moods ] && fl+=(--moods)
       install_generic "${fl[@]}"; R[ui.avatar]="generic:${R[persona.presence]:-neutral}"; save_rec; txn_log avatar "$BID reset ${fl[*]}"
       info "generic avatar restored for $(disp)$([ ${#fl[@]} = 2 ] && echo " (and the top-level mood images)"); replaced custom files were kept as *.bak-botcli-$TS"; matrix_hint;;
-    init) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; install_generic; [ -n "${R[ui.avatar]:-}" ] || { R[ui.avatar]="generic:${R[persona.presence]:-neutral}"; save_rec; }
+    init) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; legacy_guard "add generic avatar images"; install_generic; [ -n "${R[ui.avatar]:-}" ] || { R[ui.avatar]="generic:${R[persona.presence]:-neutral}"; save_rec; }
       info "generic images filled in where $(disp) had none (existing images untouched)";;
-    sync) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local f; f=$(avatar_file "$(pic_dir)") || die "no avatar in $(pic_dir) (bot avatar set|reset $BID)"
+    sync) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; legacy_guard "sync avatar images into Hermes assets"; local f; f=$(avatar_file "$(pic_dir)") || die "no avatar in $(pic_dir) (bot avatar set|reset $BID)"
       hermes_assets_from "$f"; info "Hermes assets updated from $f"; matrix_hint;;
     generic) local d; for d in "$AV_DIR"/generic/*/; do [ -d "$d" ] && printf '  %-10s %s\n' "$(basename "$d")" "$d"; done;;
     *) die "usage: bot avatar show|set BOT FILE|reset BOT [--moods]|init BOT|sync BOT | generic";;
@@ -554,7 +542,7 @@ cmd_appearance() {
     --seed) seed=${2:-}; shift;; --size) size=${2:-}; shift;; --examples) appearance_examples; return 0;;
     -*) die "appearance: unknown option $1";; *) [ -z "$q" ] && q=$1 || die "appearance: extra argument $1";; esac; shift; done
   need_id_arg "$q"; [ -n "$prompt$ex" ] || die "usage: bot appearance BOT --prompt \"...\" | --example N [--moods] [--set-avatar] [--seed N] [--size WxH]   (examples: bot appearance examples)"
-  [ "$DRY" = 1 ] || guard_mut; must_rec "$q"; local id=$BID
+  [ "$DRY" = 1 ] || guard_mut; must_rec "$q"; local id=$BID; [ "$DRY" = 1 ] || legacy_guard "generate appearance or mood images"
   local base="" ef; if [ -n "$ex" ]; then ef=$(lib_example "$ex") || die "no example '$ex' (bot appearance examples)"; base=$(grep -v '^#' "$ef" | tr '\n' ' ' | sed 's/ *$//'); fi
   [ -n "$prompt" ] && base="${base:+$base, }$prompt"
   printf '%s' "$base" | tr 'A-Z' 'a-z' | grep -Eq "$NSFW_RE" && die "that prompt is not safe for work; bot appearance only makes SFW images"
@@ -622,16 +610,21 @@ seed_profile() { # uses R ; TEMPLATE_DIR FROM_BOT SOUL_FILE : write the profile 
 }
 cmd_create() {
   guard_mut
-  local name="" id="" group="default" from="" tname="" desc="" matrix=0 start=0 soul="" notpl=0 role="" pers="" pres="" avatar=""
+  local name="" id="" group="default" from="" tname="" desc="" matrix=0 start=0 soul="" notpl=0 role="" pers="" pres="" avatar="" allsk=0
   while [ $# -gt 0 ]; do case "$1" in
     --name) name=$2; shift;; --id) id=$2; shift;; --group) group=$2; shift;; --from) from=$2; shift;;
     --template) tname=$2; shift;; --no-template) notpl=1;; --description) desc=$2; shift;;
     --matrix) matrix=1;; --no-matrix) matrix=0;; --start-desktop) start=1;; --soul) soul=$2; shift;;
-    --role) role=$2; shift;; --personality) pers=$2; shift;; --presence) pres=$2; shift;; --avatar) avatar=$2; shift;;
+    --role) role=$2; shift;; --personality) pers=$2; shift;; --presence) pres=$2; shift;; --avatar) avatar=$2; shift;; --all-skills) allsk=1;;
     -*) die "create: unknown option $1";; *) [ -z "$name" ] && name=$1 || die "create: extra argument $1";; esac; shift; done
   [ -n "$name" ] || die "usage: bot create NAME [--role R] [--personality P] [--presence X] [--template T|--from BOT] [--group G] [--avatar FILE] [--matrix] (see: bot library list)"
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,31}$ ]] || die "name: letters, digits, space . _ - (max 32)"
-  resolve "$name" >/dev/null 2>&1 && die "a bot named '$name' already exists"
+  local have_id; if have_id=$(resolve "$name" 2>/dev/null) || { [ -n "$id" ] && [ -f "$(regfile "$id")" ] && have_id=$id; }; then   # finish what exists
+    load_rec "$have_id" || die "cannot read registry entry for $have_id"; BID=$have_id; legacy_guard "finish or re-template"
+    [ -n "$role" ] && { lib_file roles "$role" >/dev/null || die "unknown role '$role' (bot role list)"; R[persona.role]=$role; }
+    [ -n "$tname" ] && { tpl_path "$tname" >/dev/null || die "no Hermes template '$tname'"; R[template]="builtin:$tname"; }
+    finish_bot "$(tpl_path "$(tpl_name_of)")"; refresh_bars; return 0
+  fi
   if [ -n "$id" ]; then valid_id "$id" || die "invalid id '$id'"; else id=$(new_id) || die "could not generate an id"; fi
   [ -e "$(regfile "$id")" ] && die "registry entry $id exists"
   [ -e "$(pdir "$id")" ] && die "Hermes profile $(pdir "$id") already exists"
@@ -654,21 +647,26 @@ cmd_create() {
      [matrix.enabled]=false [matrix.mxid]="" [persona.role]=$role [persona.personality]=$pers [persona.presence]=$pres
      [ui.color]=$(hue_of "$id") [ui.shape]=cloud [ui.character]=$id [ui.picture_aliases]="" [ui.avatar]="generic:$pres" [mood.enabled]=false)
   info "creating $name -> id $id (group $group; template ${R[template]}; role $role, personality $pers, presence $pres; desktop vnc ${R[desktop.vnc]} cdp ${R[desktop.cdp]})"
-  [ "$DRY" = 1 ] && { render_rec; info "[dry-run] would: hermes profile create $id --no-alias; write config.yaml/profile.yaml/SOUL/USER/MEMORY from $tdir; sandbox dirs; generic avatar + moods in $(pic_dir)"; return 0; }
+  local plan=""; [ -z "$tpl_id" ] && [ $allsk = 0 ] && plan=$(wanted_skills "$tname" "$role" | tr '\n' ' ')
+  [ -n "$plan" ] && check_skills $plan
+  [ "$DRY" = 1 ] && { render_rec; info "[dry-run] would: hermes profile create $id --no-alias${plan:+ --no-skills}; write config.yaml/profile.yaml/SOUL/USER/MEMORY/skin from $tdir; skills: ${plan:-$([ -n "$tpl_id" ] && echo "copied from $tpl_id" || echo "all Hermes bundled")}; sandbox dirs + AGENTS.md; launcher alias $(alias_name "$name"); generic avatar + moods in $(pic_dir)"; return 0; }
   trap 'txn_rollback; exit 1' ERR
   set -E
   local p; p=$(pdir "$id")
   save_rec; txn_add "rm -f $(sq "$(regfile "$id")")"
-  local hargs=(profile create "$id" --no-alias); [ -n "$desc" ] && hargs+=(--description "$desc")
+  local hargs=(profile create "$id" --no-alias); [ -n "$plan" ] && hargs+=(--no-skills); [ -n "$desc" ] && hargs+=(--description "$desc")
   "${H[cmd.hermes]}" "${hargs[@]}" </dev/null
   mkdir -p "$ARCH"; txn_add "[ -d $(sq "$p") ] && mv $(sq "$p") $(sq "$ARCH/$id-rollback-$TS-profile")"
   if [ $notpl = 1 ] && [ -z "$tpl_id" ]; then   # Hermes' own default config; identity files still from the template
     local keep; keep=$(mktemp -d); cp "$tdir"/*.md.tmpl "$tdir/profile.yaml.tmpl" "$tdir/.env.example" "$keep/" 2>/dev/null || true; seed_profile "$keep" "" "$soul"; rm -rf "$keep"
   else seed_profile "$tdir" "$tpl_id" "$soul"; fi
+  if [ -n "$plan" ]; then info "skills (template $tname baseline + role $role):"; local sk; for sk in $plan; do skill_install "$id" "$sk" || true; done; fi
   apply_profile
   ensure_sandbox "$id"; txn_add "rmdir $(sq "$(sbdir "$id")")/{workspace,tmp,.term} 2>/dev/null; rm -f $(sq "$(sbdir "$id")")/home/{workspace,.guix-profile}; rmdir $(sq "$(sbdir "$id")")/home $(sq "$(sbdir "$id")") 2>/dev/null; true"
+  [ -f "$tdir/AGENTS.md.tmpl" ] && [ ! -e "$(sbdir "$id")/workspace/AGENTS.md" ] && { render_tpl "$tdir/AGENTS.md.tmpl" | atomic_write "$(sbdir "$id")/workspace/AGENTS.md" 644 || true; }
   install_generic
   trap - ERR; set +E; UNDO=()
+  bot_label
   [ -n "$avatar" ] && { cmd_avatar set "$id" "$avatar" || warn "avatar not set; later: bot avatar set $id FILE"; load_rec "$id"; }
   txn_log create "$id $name"
   info "created $name ($id): profile $p, sandbox $(sbdir "$id"), desktop vnc ${R[desktop.vnc]} / cdp ${R[desktop.cdp]}, pictures $(pic_dir)"
@@ -678,15 +676,16 @@ cmd_create() {
   info "chat: ${H[cmd.hermes]} -p $id    edit: bot edit $id soul    look: bot appearance $id --example 1    desktop: bot desktop $id start"
 }
 cmd_provision() { # existing registry entry (e.g. imported) -> profile/sandbox/config
-  guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local id=$BID
+  guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local id=$BID; legacy_guard "provision or re-seed profiles"
   if [ ! -d "$(pdir "$id")" ]; then
     hermes_ok || die "Hermes CLI does not run here"
     local t=${R[template]:-builtin:default} tdir src=""; case "$t" in bot:*) src=${t#bot:}; [ -f "$(pdir "$src")/config.yaml" ] || src="";; esac
     tdir=$(tpl_path "$( [[ "$t" == builtin:* ]] && echo "${t#builtin:}" || echo default)") || tdir=$(tpl_path default)
     if [ "$DRY" = 1 ]; then info "[dry-run] ${H[cmd.hermes]} profile create $id --no-alias; seed from ${src:+bot $src + }$tdir"
-    else "${H[cmd.hermes]}" profile create "$id" --no-alias </dev/null || die "hermes profile create failed"; seed_profile "$tdir" "$src" ""; fi
+    else "${H[cmd.hermes]}" profile create "$id" --no-alias --no-skills </dev/null || die "hermes profile create failed"; seed_profile "$tdir" "$src" ""
+      local s; skills_plan "$id" "$(tpl_name_of)" "${R[persona.role]:-assistant}"; for s in "${SK_ADD[@]}"; do skill_install "$id" "$s"; done; fi
   fi
-  apply_profile; ensure_sandbox "$id"; [ "$DRY" = 1 ] || install_generic
+  apply_profile; ensure_sandbox "$id"; bot_label; [ "$DRY" = 1 ] || install_generic
   refresh_bars; info "provisioned $id"
 }
 
@@ -751,8 +750,8 @@ cmd_rename() {
   local al=",${R[aliases]:-},"; local lo; lo=$(printf '%s' "$old" | tr 'A-Z' 'a-z')
   [[ "$al" == *",$lo,"* ]] || [ "$lo" = "$BID" ] || R[aliases]="${R[aliases]:+${R[aliases]},}$lo"
   R[name]=$new; save_rec
-  local py; py="$(pdir "$BID")/profile.yaml"
-  if [ -f "$py" ] && grep -q '^    title:' "$py"; then edit_file_with "$py" sed "0,/^    title:.*/s//    title: $(printf '%s' "$new" | sed 's/[&/\]/\\&/g')/"; fi
+  if is_legacy && [ "$FORCE_LEGACY" != 1 ]; then info "legacy bot: registry name only; its profile.yaml/skin are untouched (--force-legacy to relabel Hermes too)"
+  else bot_label; fi
   txn_log rename "$BID $old -> $new"; refresh_bars; info "renamed $old -> $new (id $BID unchanged; '$lo' kept as an alias)"
 }
 cmd_group() {
@@ -788,28 +787,386 @@ cmd_edit() {
   else info "saved (backup: ${b:-none})"; [ "$what" = registry ] && { toml_flat "$f" >/dev/null && load_rec "$BID" && info "registry ok"; refresh_bars; }; txn_log edit "$BID $what"; fi
 }
 skills_dir() { printf '%s/skills' "$(pdir "$1")"; }
-cmd_skills() {
-  need_id_arg "${1:-}"; must_rec "$1"; local sub=${2:-list} sd; sd=$(skills_dir "$BID"); shift 2 2>/dev/null || shift $#
+# ---------------------------------------------------------------- legacy (adopted) bots
+# A legacy bot keeps every file exactly as it is: bot-cli only edits its registry entry. Commands that
+# would rewrite profile files, images or skill sets refuse unless --force-legacy is given.
+is_legacy() { [ "${R[legacy]:-false}" = true ] || [ "${R[template]:-}" = legacy ]; }
+legacy_guard() { # WHAT
+  is_legacy || return 0
+  [ "$FORCE_LEGACY" = 1 ] && { warn "--force-legacy: $1 for legacy bot $(disp) (files are backed up first)"; return 0; }
+  die "$(disp) (${R[id]}) is a legacy bot (template \"legacy\"): bot-cli does not $1 for it. Add --force-legacy to do it anyway."; }
+
+# ---------------------------------------------------------------- skills (Hermes bundled / optional / local)
+hermes_agent_dir() { printf '%s' "${H[hermes_agent]:-${H[hermes_home]}/hermes-agent}"; }
+skill_find() { # DIR NAME -> first skill dir named NAME under DIR (skips .archive/.hub)
+  local d; while IFS= read -r d; do [ -f "$d/SKILL.md" ] && { printf '%s\n' "$d"; return 0; }; done < <(find "$1" -mindepth 1 -maxdepth 4 \( -name '.archive' -o -name '.hub' \) -prune -o -type d -name "$2" -print 2>/dev/null); return 1; }
+skill_src() { # NAME | official/PATH -> "KIND IDENT REL" (bundled|official); fails when Hermes does not know it
+  local n=$1 a d; a=$(hermes_agent_dir)
+  case "$n" in official/*) [ -f "$a/optional-skills/${n#official/}/SKILL.md" ] && { printf 'official %s %s\n' "$n" "${n#official/}"; return 0; }; return 1;; esac
+  case "$n" in */*) n=${n##*/};; esac
+  d=$(skill_find "$a/skills" "$n") && { printf 'bundled %s %s\n' "$n" "${d#$a/skills/}"; return 0; }
+  d=$(skill_find "$a/optional-skills" "$n") && { printf 'official official/%s %s\n' "${d#$a/optional-skills/}" "${d#$a/optional-skills/}"; return 0; }
+  return 1; }
+skills_known() { [ -d "$(hermes_agent_dir)/skills" ]; }   # can skill names be validated on this host?
+check_skills() { # NAME... : die on unknown names (when Hermes is here), warn on apple/*
+  local s bad=""; for s in "$@"; do
+    case "$s" in apple/*|apple-*|imessage|findmy) warn "skill '$s' is macOS-only (Apple); it does nothing on this host";; esac
+    skills_known || continue; skill_src "$s" >/dev/null || bad+=" $s"; done
+  skills_known || warn "Hermes skills not found at $(hermes_agent_dir); skill names not validated (host.toml hermes_agent = PATH)"
+  [ -z "$bad" ] || die "unknown skill(s):$bad (Hermes bundled names, or official/CATEGORY/NAME; list: bot skills catalog)"; }
+skill_names() { # ID -> installed skill names (dir names holding SKILL.md, archives skipped)
+  local sd; sd=$(skills_dir "$1"); [ -d "$sd" ] || return 0
+  find "$sd" \( -name '.archive' -o -name '.hub' \) -prune -o -name SKILL.md -print 2>/dev/null | while IFS= read -r f; do f=${f%/SKILL.md}; printf '%s\n' "${f##*/}"; done | sort -u; }
+bundled_tracked() { # ID -> skill names Hermes tracks as bundled in the profile (.bundled_manifest)
+  local m; m="$(skills_dir "$1")/.bundled_manifest"; [ -f "$m" ] && cut -d: -f1 "$m" | sort -u; return 0; }
+list_field() { # FILE KEY -> comma list from a TOML string array
+  [ -f "$1" ] || return 0; toml_flat "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; exit}'; }
+role_toml() { local d; [ -n "${1:-}" ] || return 1; while read -r d; do [ -f "$d/roles/$1.toml" ] && { echo "$d/roles/$1.toml"; return 0; }; done < <(lib_dirs); return 1; }
+role_skills() { local f; f=$(role_toml "$1") || return 0; list_field "$f" skills | tr ',' '\n' | sed '/^$/d'; }
+tpl_name_of() { # uses R -> template name for this bot ("default" unless builtin:NAME)
+  case "${R[template]:-}" in builtin:*) echo "${R[template]#builtin:}";; *) echo default;; esac; }
+tpl_skills() { local d; d=$(tpl_path "${1:-default}") || return 0; list_field "$d/TEMPLATE.toml" skills | tr ',' '\n' | sed '/^$/d'; }
+wanted_skills() { # TEMPLATE ROLE -> baseline + role skill names (unique, in order)
+  { tpl_skills "$1"; role_skills "$2"; } | awk '!s[$0]++'; }
+skill_install() { # ID NAME : one skill through Hermes (bundled or official), or a local DIR copy
+  local id=$1 n=$2 sd src kind ident; sd=$(skills_dir "$id")
+  if [ -d "$n" ] && [ -f "$n/SKILL.md" ]; then local dst="$sd/local/$(basename "$n")"; [ -e "$dst" ] && { info "  have  $(basename "$n") (local)"; return 0; }
+    [ "$DRY" = 1 ] && { info "  [dry-run] copy $n -> $dst"; return 0; }
+    mkdir -p "$sd/local" && cp -r "$n" "$dst" && info "  added $(basename "$n") (local copy)"; txn_log skills-add "$id $dst"; return 0; fi
+  local b=${n##*/}; skill_find "$sd" "$b" >/dev/null && { info "  have  $b"; return 0; }
+  src=$(skill_src "$n") || { skills_known && { warn "  unknown skill '$n' (bot skills catalog)"; return 1; }; src="bundled $b $b"; }
+  read -r kind ident _ <<<"$src"
+  [ "$DRY" = 1 ] && { info "  [dry-run] would add $ident ($kind): ${H[cmd.hermes]} -p $id skills install $ident --yes"; return 0; }
+  if "${H[cmd.hermes]}" -p "$id" skills install "$ident" --yes </dev/null >"$STATE/skill-install.log" 2>&1 && skill_find "$sd" "$b" >/dev/null; then
+    info "  added $ident ($kind)"; txn_log skills-add "$id $ident"; return 0; fi
+  warn "  could not add $ident (log: $STATE/skill-install.log)"; return 1; }
+skill_remove() { # ID NAME : archive one skill dir (Hermes keeps a removed bundled skill removed)
+  local id=$1 s=$2 sd hit; sd=$(skills_dir "$id")
+  hit=$(find "$sd" \( -name '.archive' -o -name '.hub' \) -prune -o -mindepth 1 -maxdepth 3 -type d \( -path "$sd/$s" -o -name "${s##*/}" \) -print 2>/dev/null | head -1)
+  [ -n "$hit" ] && [ -f "$hit/SKILL.md" ] || { warn "  no skill '$s'"; return 1; }
+  [ "${s##*/}" = hermes-agent ] && warn "  hermes-agent is Hermes' essential skill; Hermes re-seeds it on the next update"
+  local dest="$ARCH/skills/$id-${s//\//_}-$TS"; [ "$DRY" = 1 ] && { info "  [dry-run] archive $hit -> $dest"; return 0; }
+  mkdir -p "$ARCH/skills" && chmod 700 "$ARCH" && mv "$hit" "$dest" && info "  removed ${s##*/} (archived: $dest)"; txn_log skills-rm "$id $dest"; }
+skills_plan() { # ID TEMPLATE ROLE [--prune] -> sets SK_ADD SK_DROP (arrays)
+  local id=$1 t=$2 r=$3 prune=${4:-}; SK_ADD=(); SK_DROP=()
+  local have want s; have=$(skill_names "$id"); want=$(wanted_skills "$t" "$r")
+  while IFS= read -r s; do [ -n "$s" ] || continue; grep -qxF "${s##*/}" <<<"$have" || SK_ADD+=("$s"); done <<<"$want"
+  [ "$prune" = --prune ] || return 0
+  local tracked; tracked=$(bundled_tracked "$id"); local wb; wb=$(printf '%s\n' "$want" | sed 's|.*/||')
+  while IFS= read -r s; do [ -n "$s" ] || continue
+    grep -qxF "$s" <<<"$tracked" || continue        # only Hermes-bundled copies; learned/hub/local skills stay
+    grep -qxF "$s" <<<"$wb" || SK_DROP+=("$s"); done <<<"$have"; }
+
+# ---------------------------------------------------------------- display name in Hermes (profile.yaml, skin, alias)
+alias_name() { printf '%s' "$1" | tr 'A-Z ' 'a-z-' | tr -cd 'a-z0-9_-'; }
+skin_tmpl() { local d; for d in "$(tpl_path "$(tpl_name_of)" 2>/dev/null)" "$(tpl_path default 2>/dev/null)"; do [ -f "$d/skin.yaml.tmpl" ] && { echo "$d/skin.yaml.tmpl"; return 0; }; done; return 1; }
+put_file() { # FILE MODE (content on stdin) : write when different; backup an existing file first; honours --dry-run
+  local f=$1 mode=$2 t; t=$(mktemp) || return 1; cat >"$t"
+  if [ -f "$f" ] && [ "$(sha256sum <"$t")" = "$(sha256sum <"$f")" ]; then rm -f "$t"; return 0; fi
+  if [ "$DRY" = 1 ]; then info "[dry-run] would $([ -f "$f" ] && echo update || echo create) $f"; udiff "$f" "$t" | sed 's/^/    /' | head -30; rm -f "$t"; return 0; fi
+  [ -f "$f" ] && backup "$f" >/dev/null; atomic_write "$f" "${mode:-}" <"$t"; rm -f "$t"; }
+udiff() { # OLD NEW -> -/+ lines (diff -u when present, else a set difference)
+  if command -v diff >/dev/null 2>&1; then diff -u "$1" "$2" 2>/dev/null | tail -n +3; return 0; fi
+  awk 'NR==FNR{a[$0]++; next} {if(a[$0]>0) a[$0]--; else print "+" $0} END{for(k in a) if(a[k]>0) print "-" k}' "${1:-/dev/null}" "$2"; }
+bot_label() { # uses R : make Hermes show the display name (profile.yaml display_name/title, bot-cli skin, `NAME` alias)
+  local id=${R[id]} p n; p=$(pdir "$id"); n=$(disp); [ -d "$p" ] || return 0
+  local py="$p/profile.yaml" cy="$p/config.yaml" esc; esc=$(printf '%s' "$(yq "$n")" | sed 's/[&/\]/\\&/g')
+  if [ -f "$py" ]; then
+    [ "$(pyaml "$py" display_name)" = "$n" ] || { if grep -q '^display_name:' "$py"; then edit_file_with "$py" sed "s/^display_name:.*/display_name: $esc/"
+      else edit_file_with "$py" awk -v l="display_name: $(yq "$n")" '{print} /^description_auto:/&&!d{print l; d=1} END{if(!d) print l}'; fi; }
+    grep -q '^    title:' "$py" && [ "$(pyaml "$py" title)" != "$n" ] && edit_file_with "$py" sed "0,/^    title:.*/s//    title: $esc/"
+  fi
+  local sk="$p/skins/$id.yaml" st
+  if st=$(skin_tmpl) && { [ ! -e "$sk" ] || head -1 "$sk" | grep -q '^# bot-cli skin'; }; then
+    V=([NAME]=$n [ID]=$id [NAME_Q]=$(yq "$n") [WELCOME_Q]=$(yq "$n is here. Type your message or /help for commands.") [LABEL_Q]=$(yq " ◉ $n "))
+    [ "$DRY" = 1 ] || mkdir -p "$p/skins"; render_tpl "$st" | put_file "$sk" 644
+  elif [ -e "$sk" ]; then info "  $sk is your own skin; left as is"; fi
+  if [ -f "$cy" ]; then local cur; cur=$(yaml_get "$cy" display skin)
+    if [ -z "$cur" ]; then edit_file_with "$cy" yaml_set display skin "$id"
+    elif [ "$cur" != "$id" ]; then info "  config.yaml display.skin is '$cur' (kept); the name shows with: display.skin: $id"; fi; fi
+  local a; a=$(alias_name "$n")
+  if [[ "$a" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] && [ "$a" != "$id" ]; then
+    if [ -e "$BIN/$a" ]; then grep -qs -- "-p $id" "$BIN/$a" && : || info "  launcher '$a' is taken ($BIN/$a); start with: ${H[cmd.hermes]} -p $id"
+    elif command -v "$a" >/dev/null 2>&1; then info "  '$a' is already a command ($(command -v "$a")); no launcher alias"
+    elif [ "$DRY" = 1 ]; then info "[dry-run] would run: ${H[cmd.hermes]} profile alias $id --name $a   (launcher: $a -> ${H[cmd.hermes]} -p $id)"
+    elif hermes_ok && "${H[cmd.hermes]}" profile alias "$id" --name "$a" </dev/null >/dev/null 2>&1; then info "  launcher: $a  (= ${H[cmd.hermes]} -p $id)"
+    else warn "  could not create the '$a' launcher (later: ${H[cmd.hermes]} profile alias $id --name $a)"; fi
+  fi
+  return 0; }
+
+# ---------------------------------------------------------------- checksum manifests (prove a profile was left alone)
+# Volatile runtime state is excluded; everything else (SOUL/USER/MEMORY, memories, config, .env, skills, assets,
+# skins, honcho.json, plugins...) is hashed. File contents are never printed, only their sha256.
+MF_PRUNE=(./logs ./cache ./audio_cache ./image_cache ./sessions ./terminal-sessions ./runtime ./telemetry ./plugin-update-checks
+          ./source-checks ./state ./pending_messages ./serve_restart_pending ./sandboxes ./processes ./cron/output ./skills/.hub/cache)
+manifest_of() { # DIR -> "sha256  ./path" lines, sorted by path
+  local d=$1 a=() x; [ -d "$d" ] || return 0
+  for x in "${MF_PRUNE[@]}"; do a+=(-path "$x" -o); done
+  (cd "$d" && find . \( "${a[@]}" -name __pycache__ \) -prune -o -type f \
+      ! -name 'state.db*' ! -name 'projects.db*' ! -name '*.lock' ! -name 'gateway.lock*' ! -name gateway-starts.log \
+      ! -name 'processes.json' ! -name 'models_dev_cache*' ! -name 'provider_models_cache*' ! -name .skills_prompt_snapshot.json \
+      ! -name .hermes_history ! -name channel_directory.json ! -name mood.json ! -name auth.json ! -name '*.pyc' \
+      ! -path './skills/.usage.json' ! -path './skills/.curator_state' -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null)
+  (cd "$d" && find . \( "${a[@]}" -name __pycache__ \) -prune -o -type l -printf 'link  %p -> %l\n' 2>/dev/null | sort); }
+bot_manifest() { # uses R -> manifest text of the profile and picture dirs
+  local id=${R[id]} pd a; printf '# bot-cli manifest %s %s %s\n' "$id" "$(date -u +%FT%TZ)" "${H[host]}"
+  printf '## profile %s\n' "$(pdir "$id")"; manifest_of "$(pdir "$id")"
+  for pd in $(printf '%s\n' "${R[ui.character]:-$id}" $(printf '%s' "${R[ui.picture_aliases]:-}" | tr ',' ' ') | awk '!s[$0]++'); do
+    [ -d "${H[pictures]}/$pd" ] || continue; printf '## pictures %s\n' "${H[pictures]}/$pd"; manifest_of "${H[pictures]}/$pd"; done; }
+manifest_diff() { # A B -> changed/added/removed paths (manifest lines only, never contents)
+  awk '/^#/{sec=$0; next} {k=sec "|" substr($0, index($0," ")+2); v=$1}
+       NR==FNR{a[k]=v; next} {if(!(k in a)) print "  added   " k; else if(a[k]!=v) print "  changed " k; delete a[k]}
+       END{for(k in a) print "  removed " k}' "$1" "$2"; }
+
+# ---------------------------------------------------------------- adopt (legacy bots: registry only, files untouched)
+cmd_adopt() {
+  guard_mut; local role="" name="" label=0 qs=() q
+  while [ $# -gt 0 ]; do case "$1" in --role) role=$2; shift;; --name) name=$2; shift;; --label) label=1;;
+    -*) die "adopt: unknown option $1";; *) qs+=("$1");; esac; shift; done
+  [ ${#qs[@]} -gt 0 ] || die "usage: bot adopt BOT|PROFILE... [--role R] [--name NAME] [--label --force-legacy]"
+  [ -n "$name" ] && [ ${#qs[@]} -gt 1 ] && die "--name works with one bot at a time"
+  [ -n "$role" ] && { lib_file roles "$role" >/dev/null || die "unknown role '$role' (bot role list)"; }
+  [ $label = 1 ] && [ "$FORCE_LEGACY" != 1 ] && die "--label writes profile.yaml and a skin into a legacy bot; add --force-legacy if you mean it"
+  local mdir="$STATE/manifests"; [ "$DRY" = 1 ] || { mkdir -p "$mdir" && chmod 700 "$mdir"; }
+  for q in "${qs[@]}"; do
+    local id new=0
+    if id=$(resolve "$q"); then load_rec "$id" || die "cannot read registry entry for $id"
+    else id=$(printf '%s' "$q" | tr 'A-Z' 'a-z'); valid_id "$id" && [ -f "$(pdir "$id")/config.yaml" ] || die "'$q' is neither a registered bot nor a Hermes profile with config.yaml"
+      rec_from_profile "$id"; new=1; fi
+    BID=$id
+    local before="$mdir/$id-$TS-before.sha256" after="$mdir/$id-$TS-after.sha256" tmpb
+    tmpb=$(mktemp); bot_manifest >"$tmpb"; [ "$DRY" = 1 ] || cp "$tmpb" "$before"
+    local nf; nf=$(grep -vc '^#' "$tmpb")
+    R[legacy]=true; R[adopted]=true; R[template]=legacy
+    [ -n "$role" ] && R[persona.role]=$role; [ -n "$name" ] && R[name]=$name
+    info "adopt $(disp) ($id)$([ $new = 1 ] && echo " (new registry entry)"): legacy = true, template = \"legacy\"${role:+, role $role (informational)}"
+    info "  skills: $(skill_names "$id" | wc -l) installed, kept exactly as they are"
+    if [ "$DRY" = 1 ]; then render_rec | sed 's/^/  | /'; info "[dry-run] would write $(regfile "$id"); $nf files hashed, nothing else would change"; rm -f "$tmpb"; continue; fi
+    save_rec; txn_log adopt "$id"
+    [ $label = 1 ] && { warn "--force-legacy --label: writing the Hermes display name into $id's profile.yaml/skin (backed up)"; bot_label; }
+    bot_manifest >"$after"; chmod 600 "$before" "$after"
+    local d; d=$(manifest_diff "$before" "$after")
+    if [ -z "$d" ]; then info "  verified: $nf files byte-for-byte unchanged (manifests: $before, $after)"
+    else warn "  files changed while adopting $id (bot activity or --label):"; printf '%s\n' "$d" >&2; fi
+    rm -f "$tmpb"
+  done
+  refresh_bars; return 0
+}
+cmd_manifest() { # BOT [--out FILE] | verify BOT FILE
+  if [ "${1:-}" = verify ]; then need_id_arg "${2:-}"; must_rec "$2"; [ -f "${3:-}" ] || die "usage: bot manifest verify BOT MANIFEST_FILE"
+    local t; t=$(mktemp); bot_manifest >"$t"; local d; d=$(manifest_diff "$3" "$t"); rm -f "$t"
+    [ -z "$d" ] && { info "$(disp): unchanged since $3"; return 0; }; info "$(disp): differs from $3:"; printf '%s\n' "$d"; return 1; fi
+  need_id_arg "${1:-}"; must_rec "$1"; local out=""; [ "${2:-}" = --out ] && out=${3:-}
+  if [ -n "$out" ]; then bot_manifest | atomic_write "$out" 600; info "wrote $out ($(grep -vc '^#' "$out") entries)"; else bot_manifest; fi; }
+
+# ---------------------------------------------------------------- roles
+cmd_role() {
+  local sub=${1:-list}; shift || true
   case "$sub" in
-    list) [ -d "$sd" ] || { info "(no skills dir)"; return 0; }
-          find "$sd" -mindepth 2 -maxdepth 3 -name SKILL.md -printf '%P\n' 2>/dev/null | sed 's|/SKILL.md$||' | sort;;
-    add) guard_mut; local src=${1:-} cat=local; [ "${2:-}" = --category ] && cat=${3:-local}
-         [ -f "$src/SKILL.md" ] || die "usage: bot skills BOT add DIR [--category C]   (DIR must contain SKILL.md)"
-         local dst="$sd/$cat/$(basename "$src")"; [ -e "$dst" ] && die "$dst exists"
-         [ "$DRY" = 1 ] && { info "[dry-run] copy $src -> $dst"; return 0; }
-         mkdir -p "$sd/$cat" && cp -r "$src" "$dst" && info "added $cat/$(basename "$src")"; txn_log skills-add "$BID $dst";;
-    rm) guard_mut; local s=${1:-}; [ -n "$s" ] || die "usage: bot skills BOT rm CATEGORY/SKILL|SKILL"
-        local hit; hit=$(find "$sd" -mindepth 1 -maxdepth 2 -type d \( -path "$sd/$s" -o -name "$s" \) | head -1)
-        [ -n "$hit" ] && [ -f "$hit/SKILL.md" ] || die "no skill '$s'"
-        local dest="$ARCH/skills/$BID-${s//\//_}-$TS"; [ "$DRY" = 1 ] && { info "[dry-run] $hit -> $dest"; return 0; }
-        mkdir -p "$ARCH/skills"; mv "$hit" "$dest" && info "removed $s (archived: $dest)"; txn_log skills-rm "$BID $dest";;
-    edit) local s=${1:-}; local hit; hit=$(find "$sd" -mindepth 1 -maxdepth 2 -type d \( -path "$sd/$s" -o -name "$s" \) | head -1)
-          [ -n "$hit" ] && [ -f "$hit/SKILL.md" ] || die "no skill '$s'"
-          backup "$hit/SKILL.md" >/dev/null; ${VISUAL:-${EDITOR:-nvim}} "$hit/SKILL.md";;
-    hermes) exec "${H[cmd.hermes]}" -p "$BID" skills "$@";;
-    *) die "usage: bot skills BOT list|add DIR [--category C]|rm SKILL|edit SKILL|hermes ARGS...";;
+    list|ls) local n f; for n in $(lib_names roles); do f=$(lib_file roles "$n")
+        printf '  %-14s %2s skills  %s%s\n' "$n" "$(role_skills "$n" | wc -l)" "$(lib_field "$f" summary)" "$([[ "$f" == "$CFG"/* ]] && echo "  (local)")"; done;;
+    show) local n=${1:-}; local f; f=$(lib_file roles "$n") || die "no role '$n' (bot role list)"
+        cat "$f"; info ""; info "skills ($(role_toml "$n" 2>/dev/null || echo "no $n.toml")): $(role_skills "$n" | tr '\n' ' ')"
+        info "a new $n bot also gets the template baseline: $(tpl_skills "$(host_template 2>/dev/null || echo default)" | tr '\n' ' ')";;
+    create|new) guard_mut; local n=${1:-} from="" summary="" title="" skills="" add="" drop="" replace=0; shift || true
+        while [ $# -gt 0 ]; do case "$1" in --from) from=$2; shift;; --summary) summary=$2; shift;; --title) title=$2; shift;;
+          --skills) skills=$2; shift;; --add) add=$2; shift;; --remove|--drop) drop=$2; shift;; --replace) replace=1;; *) die "role create: unknown option $1";; esac; shift; done
+        [[ "$n" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "usage: bot role create NAME [--from ROLE] [--skills a,b,c | --add a,b --remove c] [--summary TEXT] [--title TEXT]"
+        local d="$CFG/library/roles"; { [ -e "$d/$n.md" ] || [ -e "$d/$n.toml" ]; } && [ $replace = 0 ] && [ "$from" != "$n" ] && die "role $n exists in $d (add --replace)"
+        local body="" list=""
+        if [ -n "$from" ]; then local sf; sf=$(lib_file roles "$from") || die "no role '$from'"; body=$(lib_body "$sf"); title=${title:-$(lib_field "$sf" title)}; summary=${summary:-$(lib_field "$sf" summary)}; list=$(role_skills "$from" | paste -sd, -); fi
+        [ -n "$skills" ] && list=$skills
+        [ -n "$add" ] && list="${list:+$list,}$add"
+        [ -n "$drop" ] && list=$(printf '%s\n' ${list//,/ } | grep -vxF -f <(printf '%s\n' ${drop//,/ }) | paste -sd, -)
+        list=$(printf '%s\n' ${list//,/ } | awk 'NF&&!s[$0]++' | paste -sd, -)
+        check_skills ${list//,/ }
+        [ -n "$body" ] || body="You are a $n. (Describe what this role does; bot role show assistant has an example.)"
+        title=${title:-$(printf '%s' "${n:0:1}" | tr a-z A-Z)${n:1}}; summary=${summary:-$title}
+        role_write "$n" "$title" "$summary" "$list" "$body"; info "role $n: $(printf '%s' "$list" | tr ',' ' ')  ($d)";;
+    export) local n=${1:-} out=""; [ "${2:-}" = --out ] && out=${3:-}; local f; f=$(lib_file roles "$n") || die "no role '$n'"
+        local txt; txt=$(printf -- '---\ntitle: %s\nsummary: %s\nskills: %s\n---\n%s\n' "$(lib_field "$f" title)" "$(lib_field "$f" summary)" "$(role_skills "$n" | paste -sd, - | sed 's/,/, /g')" "$(lib_body "$f")")
+        if [ -n "$out" ]; then printf '%s\n' "$txt" | atomic_write "$out" 644; info "exported role $n -> $out"; else printf '%s\n' "$txt"; fi;;
+    import) guard_mut; local file=${1:-} n="" replace=0; shift || true
+        while [ $# -gt 0 ]; do case "$1" in --name) n=$2; shift;; --replace) replace=1;; *) die "role import: unknown option $1";; esac; shift; done
+        [ -f "$file" ] || die "usage: bot role import FILE.role.md [--name NAME] [--replace]"
+        [ "$(head -1 "$file")" = "---" ] || die "$file: not a role file (bot role export ROLE)"
+        if [ -z "$n" ]; then n=${file##*/}; n=${n%.md}; n=${n%.role}; fi
+        [[ "$n" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "role name '$n': lowercase letters, digits, - _ (use --name)"
+        [ -e "$CFG/library/roles/$n.md" ] && [ $replace = 0 ] && die "role $n exists (add --replace)"
+        local list; list=$(lib_field "$file" skills | tr -d ' ')
+        check_skills ${list//,/ }
+        role_write "$n" "$(lib_field "$file" title)" "$(lib_field "$file" summary)" "$list" "$(lib_body "$file")"; info "imported role $n ($(printf '%s' "$list" | tr ',' ' '))";;
+    *) die "usage: bot role list | show ROLE | create NAME [--from ROLE] [--skills a,b | --add a --remove b] [--summary T] | export ROLE [--out FILE] | import FILE [--name N]";;
   esac
 }
+role_write() { # NAME TITLE SUMMARY SKILLS_CSV BODY -> user library (backups of replaced files)
+  local n=$1 d="$CFG/library/roles" arr="" s; for s in ${4//,/ }; do arr+="${arr:+, }$(tq "$s")"; done
+  [ "$DRY" = 1 ] && { info "[dry-run] would write $d/$n.md and $d/$n.toml (skills: ${4//,/ })"; return 0; }
+  mkdir -p "$d"; local f; for f in "$d/$n.md" "$d/$n.toml"; do [ -e "$f" ] && backup "$f" >/dev/null; done
+  printf -- '---\ntitle: %s\nsummary: %s\n---\n%s\n' "$2" "$3" "$5" | atomic_write "$d/$n.md" 644
+  printf '# Skills a new "%s" bot gets on top of its template baseline (bot role create %s --from %s --add/--remove ...)\nname = %s\nskills = [%s]\n' "$n" "$n" "$n" "$(tq "$n")" "$arr" | atomic_write "$d/$n.toml" 644; }
+
+# ---------------------------------------------------------------- template bundles (no tar needed; no secrets, no memories)
+BUNDLE_HDR="#bot-cli-bundle 1"
+bundle_write() { # KIND NAME DIR -> bundle text on stdout
+  local kind=$1 n=$2 d=$3 f; printf '%s %s %s\n' "$BUNDLE_HDR" "$kind" "$n"
+  while IFS= read -r f; do f=${f#./}
+    case "${f##*/}" in .env|.env.*) [ "${f##*/}" = .env.example ] || { warn "skipped $f (secrets never go into a bundle)"; continue; };; esac
+    case "$f" in memories/*|sessions/*|*/memories/*|*.db|*.sqlite) warn "skipped $f"; continue;; esac
+    printf '@file %s %s\n' "$(stat -c %a "$d/$f")" "$f"; base64 -w 76 <"$d/$f"; printf '@end\n'
+  done < <(cd "$d" && find . -type f ! -name '.botcli.*' ! -name '*.bak-botcli-*' | sort); }
+bundle_read() { # FILE DEST_DIR : unpack (paths checked: relative, no ..)
+  local file=$1 dest=$2 line mode path cur="" tmp; mkdir -p "$dest"
+  while IFS= read -r line; do
+    case "$line" in
+      "@file "*) read -r _ mode path <<<"$line"
+        [[ "$mode" =~ ^[0-7]{3,4}$ ]] && [[ "$path" != /* ]] && [[ "/$path/" != */../* ]] && [[ "$path" =~ ^[A-Za-z0-9._/{}-]+$ ]] || die "bundle: bad entry '$line'"
+        cur="$dest/$path"; mkdir -p "$(dirname "$cur")"; tmp=$(mktemp); : >"$tmp";;
+      "@end") [ -n "$cur" ] || die "bundle: stray @end"; base64 -d <"$tmp" >"$cur" || die "bundle: bad data for $cur"; chmod "$mode" "$cur"; rm -f "$tmp"; cur="";;
+      "#"*) ;;
+      *) [ -n "$cur" ] && printf '%s\n' "$line" >>"$tmp";;
+    esac; done <"$file"; }
+tpl_from_bot() { # BOT_ID DEST : turn a bot's profile into a template (no .env, memories, sessions; ids -> placeholders)
+  local src=$1 d=$2 p; p=$(pdir "$src"); load_rec "$src" || true
+  local nm=${R[name]:-$src} sk; mkdir -p "$d"
+  cp "$(tpl_path default)"/{USER.md.tmpl,MEMORY.md.tmpl,profile.yaml.tmpl,skin.yaml.tmpl,AGENTS.md.tmpl,.env.example} "$d/" 2>/dev/null || true
+  [ -f "$p/SOUL.md" ] && sed -e "s/\b$nm\b/{{NAME}}/g" -e "s/\b$src\b/{{ID}}/g" "$p/SOUL.md" >"$d/SOUL.md.tmpl"
+  if [ -f "$p/config.yaml" ]; then
+    awk -v id="$src" '
+      /^_config_version:/ {next}
+      /^[^ #][^:]*:/ {sec=$0; sub(/:.*/,"",sec)}
+      sec=="terminal" && /^  command_wrapper:/ {print "  command_wrapper: {{WRAPPER}}"; next}
+      sec=="terminal" && /^  cwd:/ {print "  cwd: {{CWD}}"; next}
+      sec=="browser" && /^  cdp_url:/ {print "  cdp_url: {{CDP_URL}}"; next}
+      sec=="display" && /^  skin:/ {print "  skin: {{ID}}"; next}
+      sec=="model" && /^  base_url:/ {print "  base_url: {{MODEL_BASE_URL}}"; next}
+      /^ *[A-Za-z_]*(api_key|token|secret|password)[A-Za-z_]*:/ { v=$0; sub(/^[^:]*: */,"",v); sub(/ +#.*$/,"",v)
+        if (v!="" && v!="not-needed" && v!="\047\047" && v!="\"\"") { k=$0; sub(/:.*/,"",k); print k ": not-needed   # value removed by bot template create"; next } }
+      {gsub(id,"{{ID}}"); print}' "$p/config.yaml" >"$d/config.yaml.tmpl"
+  fi
+  local arr="" s; for s in $(skill_names "$src"); do case "$s" in apple-*|imessage|findmy) continue;; esac
+    skill_src "$s" >/dev/null 2>&1 || continue; arr+="${arr:+, }$(tq "$s")"; done
+  printf '# bot-cli Hermes template metadata (made from bot %s; no .env, memories or sessions)\nname = "%s"\ndescription = %s\nskills = [%s]\ntoolsets = ["web", "browser", "terminal", "file", "computer_use", "skills"]\n' \
+    "$src" "${d##*/}" "$(tq "Template from $nm")" "$arr" >"$d/TEMPLATE.toml"
+  mkdir -p "$d/skills"; : >"$d/skills/.gitkeep"; }
+cmd_template() {
+  local sub=${1:-list}; shift || true
+  case "$sub" in
+    list|ls) cmd_library list templates;;
+    show) local n=${1:-default} d; d=$(tpl_path "$n") || die "no template '$n'"; info "$d"
+        info "  baseline skills: $(tpl_skills "$n" | tr '\n' ' ')"; info "  toolsets kept on: $(list_field "$d/TEMPLATE.toml" toolsets | tr ',' ' ')"
+        info "  files:"; (cd "$d" && find . -type f | sort | sed 's|^\./|    |');;
+    create|init) guard_mut; local n=${1:-} from="" bot=""; shift || true
+        while [ $# -gt 0 ]; do case "$1" in --from) from=$2; shift;; --from-bot|--bot) bot=$2; shift;; *) die "template create: unknown option $1";; esac; shift; done
+        [[ "$n" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "usage: bot template create NAME [--from TEMPLATE | --from-bot BOT]"
+        local d="$CFG/templates/hermes/$n"; [ -e "$d" ] && die "$d exists"
+        if [ -n "$bot" ] || { [ -n "$from" ] && ! tpl_path "$from" >/dev/null && resolve "$from" >/dev/null; }; then
+          local bid; bid=$(resolve "${bot:-$from}") || die "unknown bot '${bot:-$from}'"
+          [ "$DRY" = 1 ] && { info "[dry-run] would make template $n from bot $bid in $d (SOUL/config with placeholders, skill list; no .env, memories, sessions)"; return 0; }
+          tpl_from_bot "$bid" "$d"; info "template $n from bot $bid: $d (skills: $(tpl_skills "$n" | wc -l); check SOUL.md.tmpl and config.yaml.tmpl)"
+        else
+          local s; s=$(tpl_path "${from:-default}") || die "no template '${from:-default}'"
+          [ "$DRY" = 1 ] && { info "[dry-run] would copy template ${from:-default} -> $d"; return 0; }
+          mkdir -p "$d" && cp -r "$s/." "$d/" && sed -i "s/^name = .*/name = \"$n\"/" "$d/TEMPLATE.toml" 2>/dev/null
+          info "copied '${from:-default}' to $d - edit the files there, then: bot create NAME --template $n"
+        fi;;
+    export) local n=${1:-default} out=""; [ "${2:-}" = --out ] && out=${3:-}; local d; d=$(tpl_path "$n") || die "no template '$n'"
+        out=${out:-$PWD/$n.botcli-template}
+        if [[ "$out" == *.tar.gz || "$out" == *.tgz ]]; then command -v tar >/dev/null || die "tar is not installed here; use a .botcli-template file"
+          (cd "$d" && tar --exclude='.env' --exclude='memories' --exclude='*.bak-botcli-*' -czf "$out" .) || die "tar failed"
+        else bundle_write template "$n" "$d" | atomic_write "$out" 644; fi
+        info "exported template $n -> $out (no .env, memories or sessions)";;
+    import) guard_mut; local file=${1:-} n="" replace=0; shift || true
+        while [ $# -gt 0 ]; do case "$1" in --name) n=$2; shift;; --replace) replace=1;; *) die "template import: unknown option $1";; esac; shift; done
+        [ -f "$file" ] || die "usage: bot template import FILE [--name NAME] [--replace]"
+        local hdr; hdr=$(head -1 "$file"); local kind=bundle
+        case "$hdr" in "$BUNDLE_HDR template "*) n=${n:-${hdr##* }};; *) [ "$(od -An -N2 -tx1 "$file" | tr -d ' ')" = 1f8b ] && kind=tar || die "$file: not a bot-cli template bundle";; esac
+        [ -n "$n" ] || { n=${file##*/}; n=${n%%.*}; }
+        [[ "$n" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "template name '$n' (use --name)"
+        local d="$CFG/templates/hermes/$n"; [ -e "$d" ] && [ $replace = 0 ] && die "$d exists (add --replace)"
+        [ "$DRY" = 1 ] && { info "[dry-run] would import $file -> $d"; return 0; }
+        local tmp; tmp=$(mktemp -d)
+        if [ $kind = tar ]; then command -v tar >/dev/null || die "tar is not installed here"; tar -xzf "$file" -C "$tmp" --no-same-owner || die "tar failed"
+        else bundle_read "$file" "$tmp"; fi
+        find "$tmp" -name '.env' -delete; rm -rf "$tmp/memories"
+        [ -f "$tmp/TEMPLATE.toml" ] || { rm -rf "$tmp"; die "$file has no TEMPLATE.toml"; }
+        sed -i "s/^name = .*/name = \"$n\"/" "$tmp/TEMPLATE.toml"
+        local sk; sk=$(list_field "$tmp/TEMPLATE.toml" skills); check_skills ${sk//,/ }
+        [ -e "$d" ] && { mkdir -p "$ARCH"; mv "$d" "$ARCH/template-$n-$TS"; info "previous $n kept in $ARCH/template-$n-$TS"; }
+        mkdir -p "$(dirname "$d")" && mv "$tmp" "$d" && chmod 755 "$d"; info "imported template $n -> $d";;
+    apply|rebase) cmd_rebase "$@";;
+    *) die "usage: bot template list | show [T] | create NAME [--from T | --from-bot BOT] | export T [--out FILE] | import FILE [--name N] | apply BOT [--template T] [--role R] [--prune]";;
+  esac
+}
+cmd_rebase() { # BOT [--template T] [--role R] [--prune] : move a bot onto a template baseline + role skills (backups; --dry-run shows all)
+  local q="" t="" role="" prune=""
+  while [ $# -gt 0 ]; do case "$1" in --template) t=$2; shift;; --role) role=$2; shift;; --prune) prune=--prune;; -*) die "template apply: unknown option $1";; *) q=$1;; esac; shift; done
+  need_id_arg "$q"; [ "$DRY" = 1 ] || guard_mut; must_rec "$q"; legacy_guard "apply a template"
+  t=${t:-$(tpl_name_of)}; role=${role:-${R[persona.role]:-assistant}}
+  local tdir; tdir=$(tpl_path "$t") || die "no template '$t'"; lib_file roles "$role" >/dev/null || die "unknown role '$role'"
+  local p; p=$(pdir "$BID"); [ -d "$p" ] || die "no profile $p (bot provision $BID)"
+  info "$([ "$DRY" = 1 ] && echo "[dry-run] ")rebase $(disp) ($BID) onto template $t + role $role"
+  skills_plan "$BID" "$t" "$role" "$prune"
+  local have; have=$(skill_names "$BID" | wc -l)
+  info "skills: $have installed -> $(( have + ${#SK_ADD[@]} - ${#SK_DROP[@]} )) (baseline: $(tpl_skills "$t" | tr '\n' ' '); role: $(role_skills "$role" | tr '\n' ' '))"
+  local s; for s in "${SK_ADD[@]}"; do skill_install "$BID" "$s"; done
+  if [ -n "$prune" ]; then for s in "${SK_DROP[@]}"; do skill_remove "$BID" "$s"; done
+  else [ ${#SK_DROP[@]} -gt 0 ] || skills_plan "$BID" "$t" "$role" --prune; info "  (keeping ${#SK_DROP[@]} bundled skills outside the set; --prune archives them)"; fi
+  local cy="$p/config.yaml"
+  if [ -f "$cy" ]; then
+    grep -q '^platform_toolsets:' "$cy" || { info "config.yaml: platform_toolsets.cli = [hermes-cli] (web, browser, terminal, file, computer_use, skills on)"; edit_file_with "$cy" yaml_set platform_toolsets cli '[hermes-cli]'; }
+  fi
+  if [ -f "$p/SOUL.md" ] && ! grep -q 'Skills on demand' "$p/SOUL.md"; then
+    info "SOUL.md: add the skills-on-demand rule (rest of SOUL.md unchanged)"
+    edit_file_with "$p/SOUL.md" awk -v id="$BID" '{print} END{print ""; print "## Skills on demand"; print "You start with a small set of skills. When a task needs one you do not have, name it and ask your owner for"; print "permission first. Only after a clear yes does it get installed (your owner runs `bot skills " id " add SKILL`),"; print "then load it with skill_view. Never install skills without asking."}'
+  fi
+  local ws; ws="$(sbdir "$BID")/workspace/AGENTS.md"
+  if [ -f "$tdir/AGENTS.md.tmpl" ] && [ ! -e "$ws" ]; then V=([NAME]=$(disp) [ID]=$BID); [ "$DRY" = 1 ] && info "[dry-run] would create $ws (working rules incl. skills on demand)" || { render_tpl "$tdir/AGENTS.md.tmpl" | atomic_write "$ws" 644; info "created $ws"; }; fi
+  bot_label
+  R[template]="builtin:$t"; R[persona.role]=$role; save_rec
+  [ "$DRY" = 1 ] && info "[dry-run] nothing was changed" || { txn_log rebase "$BID $t $role $prune"; info "done (backups: *.bak-botcli-$TS; archived skills: $ARCH/skills)"; }
+}
+cmd_skills() {
+  [ "${1:-}" = catalog ] && { shift; skills_catalog "$@"; return; }
+  need_id_arg "${1:-}"; must_rec "$1"; local sub=${2:-list} sd; sd=$(skills_dir "$BID"); shift 2 2>/dev/null || shift $#
+  case "$sub" in
+    list|ls) [ -d "$sd" ] || { info "(no skills dir)"; return 0; }
+          find "$sd" \( -name '.archive' -o -name '.hub' \) -prune -o -mindepth 2 -maxdepth 3 -name SKILL.md -printf '%P\n' 2>/dev/null | sed 's|/SKILL.md$||' | sort;;
+    count) skill_names "$BID" | wc -l;;
+    add|install) [ $# -gt 0 ] || die "usage: bot skills BOT add SKILL...   (Hermes bundled names, official/CATEGORY/NAME, or a DIR with SKILL.md)"
+          [ "$DRY" = 1 ] || guard_mut; local a=() s cat=""; while [ $# -gt 0 ]; do case "$1" in --category) cat=$2; shift;; *) a+=("$1");; esac; shift; done
+          is_legacy && info "$(disp) is a legacy bot: only the named skill(s) change"
+          local rc=0; for s in "${a[@]}"; do skill_install "$BID" "$s" || rc=1; done; return $rc;;
+    rm|remove|uninstall) [ $# -gt 0 ] || die "usage: bot skills BOT remove SKILL..."
+          [ "$DRY" = 1 ] || guard_mut; is_legacy && info "$(disp) is a legacy bot: only the named skill(s) change"
+          local s rc=0; for s in "$@"; do skill_remove "$BID" "$s" || rc=1; done; return $rc;;
+    sync) [ "$DRY" = 1 ] || guard_mut; legacy_guard "sync skills to a template/role set"; local prune=""; [ "${1:-}" = --prune ] && prune=--prune
+          local t r; t=$(tpl_name_of); r=${R[persona.role]:-assistant}; skills_plan "$BID" "$t" "$r" "$prune"
+          info "$(disp): template $t + role $r -> add ${#SK_ADD[@]}$([ -n "$prune" ] && echo ", archive ${#SK_DROP[@]}")"
+          local s; for s in "${SK_ADD[@]}"; do skill_install "$BID" "$s"; done; for s in "${SK_DROP[@]}"; do skill_remove "$BID" "$s"; done;;
+    diff|plan) local t r; t=$(tpl_name_of); r=${R[persona.role]:-assistant}; skills_plan "$BID" "$t" "$r" --prune
+          info "$(disp): template $t + role $r$(is_legacy && echo " (legacy bot: informational only)")"
+          info "  missing (bot skills $BID sync):   ${SK_ADD[*]:-none}"; info "  extra bundled (sync --prune):    ${SK_DROP[*]:-none}";;
+    edit) local s=${1:-}; local hit; hit=$(skill_find "$sd" "${s##*/}") || die "no skill '$s'"
+          backup "$hit/SKILL.md" >/dev/null; ${VISUAL:-${EDITOR:-nvim}} "$hit/SKILL.md";;
+    hermes) exec "${H[cmd.hermes]}" -p "$BID" skills "$@";;
+    *) die "usage: bot skills BOT list|count|add SKILL...|remove SKILL...|sync [--prune]|diff|edit SKILL|hermes ARGS...   bot skills catalog [TEXT]";;
+  esac
+}
+skills_catalog() { # [TEXT] : Hermes bundled + optional skill names
+  local a; a=$(hermes_agent_dir); [ -d "$a/skills" ] || die "Hermes skills not found at $a (host.toml hermes_agent = PATH)"
+  { (cd "$a/skills" && find . -name SKILL.md | sed 's|^\./||;s|/SKILL.md$||;s|^|bundled   |')
+    [ -d "$a/optional-skills" ] && (cd "$a/optional-skills" && find . -name SKILL.md | sed 's|^\./||;s|/SKILL.md$||;s|^|official  official/|'); } | sort -k2 | grep -i -- "${1:-}" || true; }
+finish_bot() { # uses R ; TEMPLATE_DIR : complete a half-made or older bot without overwriting what exists
+  local id=${R[id]} tdir=$1 p; p=$(pdir "$id")
+  info "$(disp) ($id) exists: checking what is missing"
+  if [ ! -d "$p" ]; then [ "$DRY" = 1 ] && info "[dry-run] would create the Hermes profile $id (--no-skills) and seed it from $tdir" || {
+      "${H[cmd.hermes]}" profile create "$id" --no-alias --no-skills </dev/null || die "hermes profile create failed"; seed_profile "$tdir" "" ""; info "  created profile $p"; }
+  else local f; for f in SOUL.md memories/USER.md memories/MEMORY.md profile.yaml; do [ -s "$p/$f" ] || info "  missing $f$([ "$DRY" = 1 ] || echo " (bot provision $id re-seeds a fresh profile only; write it with bot edit)")"; done; fi
+  local s; skills_plan "$id" "$(tpl_name_of)" "${R[persona.role]:-assistant}"
+  [ ${#SK_ADD[@]} -gt 0 ] && info "  skills to add: ${SK_ADD[*]}"; for s in "${SK_ADD[@]}"; do skill_install "$id" "$s"; done
+  apply_profile; [ "$DRY" = 1 ] || ensure_sandbox "$id"; bot_label; [ "$DRY" = 1 ] || install_generic
+  save_rec; info "$(disp) is complete"; }
 
 # ---------------------------------------------------------------- sandbox / desktop / matrix
 cmd_sandbox() {
@@ -845,7 +1202,7 @@ cmd_mood() { # BOT [on|off|status]
   need_id_arg "${1:-}"; must_rec "$1"
   case "${2:-status}" in
     status) printf '%s\n' "${R[mood.enabled]:-false}"; return 0;;
-    on|true|yes) guard_mut; R[mood.enabled]=true;; off|false|no) guard_mut; R[mood.enabled]=false;;
+    on|true|yes) guard_mut; legacy_guard "switch mood handling"; R[mood.enabled]=true;; off|false|no) guard_mut; legacy_guard "switch mood handling"; R[mood.enabled]=false;;
     *) die "usage: bot mood BOT [on|off|status]";; esac
   save_rec
   info "$(disp): mood ${R[mood.enabled]} (hermes-mood --profile $BID; the Matrix lounge picks it up on its next gateway start)"
@@ -957,7 +1314,15 @@ cmd_doctor() {
     load_rec "$id" || { bad "registry entry unreadable"; continue; }
     local p; p=$(pdir "$id"); local cy="$p/config.yaml"
     [ -d "$p" ] && ok "profile $p" || bad "missing profile $p (bot provision $id)"
-    if [ "${R[sandbox.enabled]:-true}" = true ]; then
+    if is_legacy; then ok "legacy bot (template legacy${R[persona.role]:+, role ${R[persona.role]}}): files are not managed; $(skill_names "$id" | wc -l) skills kept as they are"
+    elif [ -f "$cy" ]; then local ts miss=""; for ts in $(list_field "$(tpl_path "$(tpl_name_of)" 2>/dev/null)/TEMPLATE.toml" toolsets | tr ',' ' '); do
+        awk -v t="$ts" '/^disabled_toolsets:/{on=1;next} on&&/^[^ -]/{on=0} on&&$0~"- *"t"$"{f=1} /^disabled_toolsets: *\[/&&index($0,t){f=1} END{exit !f}' "$cy" && miss+=" $ts"
+        if grep -q '^platform_toolsets:' "$cy"; then local cl; cl=$(awk '/^platform_toolsets:/{on=1;next} on&&/^[^ ]/{on=0} on&&/^  cli:/{print; getline; while($0 ~ /^    - /){print; if((getline)<=0) break}; exit}' "$cy")
+          [[ "$cl" == *hermes-cli* || "$cl" == *" all"* || "$cl" == *"[all"* || "$cl" =~ [^a-z_]$ts([^a-z_]|$) ]] || miss+=" $ts"; fi; done
+      [ -z "$miss" ] && ok "baseline toolsets on (web browser terminal file computer_use skills)" || meh "toolsets off in config.yaml:$miss (template baseline keeps them on)"
+      [ "$(pyaml "$p/profile.yaml" display_name)" = "$(disp)" ] && ok "Hermes display name $(disp)" || meh "profile.yaml display_name is not '$(disp)' (bot rename $id \"$(disp)\" re-labels)"
+    fi
+    if ! is_legacy && [ "${R[sandbox.enabled]:-true}" = true ]; then
       [ -d "$(sbdir "$id")/home" ] && [ -d "$(sbdir "$id")/workspace" ] && ok "sandbox dirs" || bad "sandbox dirs missing (bot sandbox $id ensure)"
       if [ -f "$cy" ]; then
         [ "$(yaml_get "$cy" terminal command_wrapper)" = "$BIN/${H[cmd.sandbox_exec]} $id" ] && ok "terminal.command_wrapper" || bad "terminal.command_wrapper is not '$BIN/${H[cmd.sandbox_exec]} $id' (bot apply $id)"
@@ -996,7 +1361,9 @@ cmd_doctor() {
   local o; o=$(cmd_orphans list); [ -n "$o" ] && meh "Hermes profiles not in the registry: $(printf '%s' "$o" | awk '{print $1}' | tr '\n' ' ')(bot orphans)"
   info "result: $nfail fail, $nwarn warn"; [ $nfail = 0 ]
 }
-cmd_apply() { guard_mut; local id; for id in ${1:-$(reg_ids)}; do id=$(resolve "$id") || die "unknown bot"; load_rec "$id"; apply_profile; ensure_sandbox "$id"; info "applied $id"; done; }
+cmd_apply() { guard_mut; local id; for id in ${1:-$(reg_ids)}; do id=$(resolve "$id") || die "unknown bot"; load_rec "$id"
+  if is_legacy && [ "$FORCE_LEGACY" != 1 ]; then info "$id: legacy bot, skipped (files untouched; --force-legacy to apply)"; continue; fi
+  apply_profile; ensure_sandbox "$id"; info "applied $id"; done; }
 
 # ---------------------------------------------------------------- migrate (adopt existing profiles)
 legacy_ports() { # ID -> "vnc cdp" from the legacy desktop helper's case table
@@ -1007,6 +1374,29 @@ lounge_field() { # ID FIELD -> value from the Matrix lounge json (flat, line bas
   awk -v id="\"$1\": {" -v fld="\"$2\":" 'index($0,id){on=1;n=0;next} on{n++; if(index($0,fld)){v=$0; sub(/.*": *"/,"",v); sub(/".*/,"",v); print v; exit} if(n>12) exit}' "$lf"
 }
 pyaml() { awk -v k="$2" '$0 ~ "^ *"k":" {v=$0; sub("^ *"k": *","",v); gsub(/^'\''|'\''$/,"",v); gsub(/^"|"$/,"",v); print v; exit}' "$1" 2>/dev/null; }
+rec_from_profile() { # PROFILE_ID -> R : registry entry read from an existing Hermes profile (nothing is written)
+  local id=$1 d; d="$(pdir "$1")/"
+  local cy="$d/config.yaml" py="$d/profile.yaml" nm title al="" ports vnc cdp mx
+  title=$( [ -f "$py" ] && pyaml "$py" title ); nm=$(lounge_field "$id" display); [ -n "$nm" ] || nm=$title
+  [ -n "$nm" ] && [ "$nm" != "''" ] || nm="$(printf '%s' "${id:0:1}" | tr a-z A-Z)${id:1}"
+  [ "$(printf '%s' "$nm" | tr 'A-Z' 'a-z')" = "$id" ] && nm="$(printf '%s' "${id:0:1}" | tr a-z A-Z)${id:1}"
+  local lnm; lnm=$(printf '%s' "$nm" | tr 'A-Z' 'a-z'); [ "$lnm" != "$id" ] && al=$lnm
+  cdp=$(yaml_get "$cy" browser cdp_url | grep -o '[0-9]*$'); ports=$(legacy_ports "$id") || ports=""
+  vnc=${ports% *}; [ -n "$cdp" ] || cdp=${ports#* }
+  [ -n "$vnc" ] || { [ -n "$cdp" ] && vnc=$((cdp - ${H[ports.cdp_offset]})); }
+  mx=$(lounge_field "$id" mxid)
+  local pics="" pd; for pd in "${H[pictures]}"/*/; do pd=${pd%/}; pd=${pd##*/}; local lp; lp=$(printf '%s' "$pd" | tr 'A-Z' 'a-z')
+    [ "$lp" = "$id" ] || [ "$lp" = "$lnm" ] && pics="${pics:+$pics,}$pd"; done
+  local desc=""; [ -f "$py" ] && desc=$(pyaml "$py" description)
+  R=([schema]=$SCHEMA [id]=$id [name]=$nm [aliases]=$al [description]=$desc [group]=default [enabled]=true [legacy]=true [template]=legacy
+     [origin_host]=${H[host]} [managed_by]=local [revision]=0 [created]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+     [profile.hermes]=$id [model.preset]=local [model.base_url]=$(yaml_get "$cy" model base_url)
+     [sandbox.enabled]=$([ -n "$(yaml_get "$cy" terminal command_wrapper)" ] && echo true || echo false)
+     [desktop.enabled]=$([ -n "$cdp" ] && echo true || echo false) [desktop.autostart]=true [desktop.vnc]=$vnc [desktop.cdp]=$cdp [desktop.resolution]=1600x900
+     [matrix.enabled]=$([ -n "$mx" ] && echo true || echo false) [matrix.mxid]=$mx
+     [ui.color]=$( [ -f "$py" ] && pyaml "$py" color ) [ui.shape]=$( [ -f "$py" ] && pyaml "$py" shape ) [ui.character]=$id [ui.picture_aliases]=$pics
+     [mood.enabled]=$([ -f "$d/mood.json" ] && echo true || echo false))
+}
 cmd_migrate() {
   local write=0 force=0; while [ $# -gt 0 ]; do case "$1" in --write) write=1;; --dry-run) write=0;; --force) force=1;; *) die "migrate: --dry-run|--write [--force]";; esac; shift; done
   [ $write = 1 ] && guard_mut
@@ -1019,26 +1409,7 @@ cmd_migrate() {
     valid_id "$id" || { skipped+=" $id(invalid id)"; continue; }
     [ -f "$d/config.yaml" ] || { skipped+=" $id(no config.yaml: not a bot; see bot orphans)"; continue; }
     if [ -f "$(regfile "$id")" ] && [ $force = 0 ]; then skipped+=" $id(already registered)"; continue; fi
-    local cy="$d/config.yaml" py="$d/profile.yaml" nm title al="" ports vnc cdp mx
-    title=$( [ -f "$py" ] && pyaml "$py" title ); nm=$(lounge_field "$id" display); [ -n "$nm" ] || nm=$title
-    [ -n "$nm" ] && [ "$nm" != "''" ] || nm="$(printf '%s' "${id:0:1}" | tr a-z A-Z)${id:1}"
-    [ "$(printf '%s' "$nm" | tr 'A-Z' 'a-z')" = "$id" ] && nm="$(printf '%s' "${id:0:1}" | tr a-z A-Z)${id:1}"
-    local lnm; lnm=$(printf '%s' "$nm" | tr 'A-Z' 'a-z'); [ "$lnm" != "$id" ] && al=$lnm
-    cdp=$(yaml_get "$cy" browser cdp_url | grep -o '[0-9]*$'); ports=$(legacy_ports "$id") || ports=""
-    vnc=${ports% *}; [ -n "$cdp" ] || cdp=${ports#* }
-    [ -n "$vnc" ] || { [ -n "$cdp" ] && vnc=$((cdp - ${H[ports.cdp_offset]})); }
-    mx=$(lounge_field "$id" mxid)
-    local pics="" pd; for pd in "${H[pictures]}"/*/; do pd=${pd%/}; pd=${pd##*/}; local lp; lp=$(printf '%s' "$pd" | tr 'A-Z' 'a-z')
-      [ "$lp" = "$id" ] || [ "$lp" = "$lnm" ] && pics="${pics:+$pics,}$pd"; done
-    local desc=""; [ -f "$py" ] && desc=$(pyaml "$py" description)
-    R=([schema]=$SCHEMA [id]=$id [name]=$nm [aliases]=$al [description]=$desc [group]=default [enabled]=true [legacy]=true
-       [origin_host]=${H[host]} [managed_by]=local [revision]=0 [created]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-       [profile.hermes]=$id [model.preset]=local [model.base_url]=$(yaml_get "$cy" model base_url)
-       [sandbox.enabled]=$([ -n "$(yaml_get "$cy" terminal command_wrapper)" ] && echo true || echo false)
-       [desktop.enabled]=$([ -n "$cdp" ] && echo true || echo false) [desktop.autostart]=true [desktop.vnc]=$vnc [desktop.cdp]=$cdp [desktop.resolution]=1600x900
-       [matrix.enabled]=$([ -n "$mx" ] && echo true || echo false) [matrix.mxid]=$mx
-       [ui.color]=$( [ -f "$py" ] && pyaml "$py" color ) [ui.shape]=$( [ -f "$py" ] && pyaml "$py" shape ) [ui.character]=$id [ui.picture_aliases]=$pics
-       [mood.enabled]=$([ -f "$d/mood.json" ] && echo true || echo false))
+    rec_from_profile "$id"
     n=$((n+1)); info "# $(regfile "$id")"; render_rec; info ""
     [ $write = 1 ] && { R[revision]=0; save_rec; }
   done
@@ -1243,17 +1614,26 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot create NAME [--role R] [--personality P] [--presence feminine|masculine|neutral] [--group G]
              [--template T | --from BOT | --no-template] [--avatar FILE] [--matrix|--no-matrix]
              [--start-desktop] [--soul FILE] [--description TEXT] [--id ID]
+             [--all-skills]   an existing NAME is finished, not duplicated (missing profile/skills/label)
+  bot adopt BOT|PROFILE... [--role R] [--name N]   keep a bot's files byte-for-byte; registry only
+                                     (legacy = true, template = "legacy"; sha256 manifests before/after)
+  bot manifest BOT [--out FILE] | verify BOT FILE  checksum manifest (volatile state excluded)
   bot library list [roles|personalities|presence|examples|templates] | show KIND NAME
-  bot template list | show [T] | init NAME [--from T]     local copies of the clean Hermes template
+  bot role list | show R | create NAME [--from R] [--skills a,b | --add a --remove b] [--summary T]
+           | export R [--out FILE] | import FILE [--name N] [--replace]
+  bot template list | show [T] | create NAME [--from T | --from-bot BOT] | export T [--out FILE]
+           | import FILE [--name N] | apply BOT [--template T] [--role R] [--prune]   (try --dry-run)
   bot avatar show BOT | set BOT FILE | reset BOT [--moods] | init BOT | sync BOT | generic
   bot appearance BOT --prompt TEXT | --example N [--moods] [--set-avatar] [--seed N] [--size WxH]
   bot appearance examples
   bot provision BOT                  build profile/sandbox/config for an existing (e.g. imported) entry
   bot delete BOT [--purge]           archive (default) or permanently remove
   bot restore ARCHIVE_DIR
-  bot rename BOT NEW_NAME            display name only; id and directories never move
+  bot rename BOT NEW_NAME            display name (registry, Hermes display_name/skin, launcher alias);
+                                     id and directories never move
   bot edit BOT soul|user|memory|config|profile|registry
-  bot skills BOT list|add DIR [--category C]|rm SKILL|edit SKILL|hermes ARGS...
+  bot skills BOT list|count|add SKILL...|remove SKILL...|sync [--prune]|diff|edit SKILL|hermes ARGS...
+  bot skills catalog [TEXT]          Hermes bundled + optional skill names
   bot group list | set BOT GROUP | rename OLD NEW
   bot enable|disable BOT
   bot sandbox BOT status|lock|unlock [--for DUR]|toggle|ensure|reset
@@ -1266,11 +1646,11 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot migrate-ids [--plan]                     plan moving legacy name-ids to opaque ids
   bot export [BOT...] [--out DIR]   bot import DIR [--replace] [--provision]
   bot menu | waybar | rows | services | lock-all | ports BOT | resolve NAME | version
-Global: --dry-run  --yes
+Global: --dry-run  --yes  --force-legacy (let a command rewrite a legacy bot's files; backed up)
 EOF
 }
 main() {
-  local args=() a; for a in "$@"; do case "$a" in --dry-run|-n) DRY=1;; --yes|-y) YES=1;; --write) DRY=0; args+=("$a");; *) args+=("$a");; esac; done
+  local args=() a; for a in "$@"; do case "$a" in --dry-run|-n) DRY=1;; --force-legacy) FORCE_LEGACY=1;; --yes|-y) YES=1;; --write) DRY=0; args+=("$a");; *) args+=("$a");; esac; done
   set -- "${args[@]+"${args[@]}"}"
   load_host
   local c=${1:-help}; shift || true
@@ -1285,6 +1665,7 @@ main() {
     migrate) cmd_migrate "$@";; migrate-ids) cmd_migrate_ids "$@";; export) cmd_export "$@";; import) cmd_import "$@";;
     library|lib) cmd_library "$@";; template|templates) cmd_template "$@";; avatar) cmd_avatar "$@";; appearance|look) cmd_appearance "$@";;
     mood) cmd_mood "$@";; herdr) cmd_herdr "$@";;
+    adopt) cmd_adopt "$@";; manifest) cmd_manifest "$@";; role|roles) cmd_role "$@";; rebase) cmd_rebase "$@";;
     menu) cmd_menu;; waybar) cmd_waybar;; rows) cmd_rows;; services) cmd_services;; lock-all) cmd_lock_all;;
     version|--version) echo "bot $BOT_VERSION";; help|-h|--help) usage;;
     *) usage >&2; exit 2;;

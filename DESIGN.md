@@ -168,6 +168,36 @@ directory, `mv` over the original, keep the original mode. Each mutating command
 | Matrix avatar and display name | `bot matrix avatar` (owner runs it); display name via the login helper | pushed by the central manager |
 | Central manager | registry keys travel with export/import; images do not | image bundles in the archive/export format |
 
+## 6b. Roles, skills, display names, legacy bots (0.4)
+
+* **Skill sets.** `TEMPLATE.toml` has `skills` (baseline) and `toolsets` (must stay on);
+  `library/roles/<role>.toml` has `skills`. Wanted set = baseline ∪ role. Creation uses
+  `hermes profile create --no-skills` (Hermes writes `.no-bundled-skills`, so `hermes update` seeds
+  only its essential `hermes-agent` and never re-adds the others), then
+  `hermes -p ID skills install NAME --yes` per skill: Hermes copies the bundled or official copy and
+  records it in `.bundled_manifest`, so updates keep refreshing it. Removal moves the skill folder to
+  `archive/skills/` (Hermes treats a tracked skill that is gone as user-deleted and leaves it gone).
+  `--prune` only archives Hermes-bundled copies; learned, hub and local skills are never pruned.
+* **Skills on demand.** Bots cannot run `bot` (agent guard) and their shell is sandboxed, so
+  installing is the owner's step: the SOUL/AGENTS rule makes the bot ask, the owner runs
+  `bot skills BOT add SKILL` (or `hermes -p ID skills install`).
+* **Display names.** Hermes reads `profile.yaml display_name` (presentation only: `hermes profile
+  list/show`, desktop app, rooms). The CLI/TUI prompt prefix (`bot-45d31f ❯`) and the banner's
+  `Profile:` line always print the canonical profile id; Hermes has no setting for them. bot-cli
+  therefore also writes a skin (`branding.agent_name`, `response_label`, `welcome`, `banner_logo`)
+  and a launcher alias via `hermes profile alias ID --name NAME`. Renaming the profile id itself is
+  out (ids are opaque and permanent).
+* **Legacy.** `legacy = true` or `template = "legacy"` means "never rewrite": guarded commands call
+  `legacy_guard` and stop unless `--force-legacy`. Manifests: `sha256  ./path` per file, `link` lines
+  for symlinks, sections per folder, in `~/.local/state/bot-cli/manifests/` (mode 600). Excluded:
+  `state.db*`, `projects.db*`, `*.lock`, `logs/ cache/ audio_cache/ image_cache/ sessions/
+  terminal-sessions/ runtime/ telemetry/ state/ plugin-update-checks/ source-checks/
+  pending_messages/ cron/output/`, `processes.json`, model caches, `.hermes_history`,
+  `.skills_prompt_snapshot.json`, `channel_directory.json`, `mood.json` (live mood), `auth.json`
+  (token refreshes), `skills/.usage.json`, `skills/.curator_state`.
+* **Bundles.** `#bot-cli-bundle 1 KIND NAME`, then `@file MODE PATH` + base64 + `@end` per file;
+  paths must be relative without `..`. Plain text so hosts without tar/gzip/python can use it.
+
 ## 7. Central management and sync interface
 
 Goal: a separate management service (for example a VM that later also hosts the sandboxes) owns the
