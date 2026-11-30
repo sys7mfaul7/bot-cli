@@ -1,6 +1,6 @@
 # bot-cli design
 
-Status: v0.2 (templates, library, avatars, appearance). This document is generic; host-specific notes live outside the repo.
+Status: v0.3 (templates, library, avatars, appearance; registry-driven integrations, herdr). This document is generic; host-specific notes live outside the repo.
 
 ## 1. Goals
 
@@ -85,7 +85,9 @@ Mutating commands refuse to run from a bot's own tool process.
 | `skills BOT list\|add DIR\|rm SKILL\|edit SKILL\|hermes ...` | `rm` moves the skill into the archive | move back |
 | `group list\|set\|rename`, `enable\|disable` | registry only (disable also revokes full access and stops the desktop) | flip back |
 | `sandbox BOT status\|lock\|unlock [--for DUR]\|toggle\|ensure\|reset` | delegates access changes to the access helper; `reset` archives the sandbox home | restore from archive |
-| `desktop BOT start\|stop\|restart\|status\|view\|ports` | delegates to the desktop helper with the registry ports | stop |
+| `desktop BOT start\|stop\|restart\|status\|view\|ports\|autostart [on\|off]` | delegates to the desktop helper with the registry ports; `autostart` flips `desktop.autostart` (registry only) | stop / flip back |
+| `mood BOT [on\|off\|status]` | flips `mood.enabled` (registry only); mood tools give such a bot the generic SFW vocabulary | flip back |
+| `herdr status\|sync [--group G] [--run]` | reads `herdr workspace list` / `tab list`; per group finds a workspace labelled with the group (`default` -> `bots`), creates it if a tab is needed (`--no-focus`), then one tab per enabled bot labelled with its display name (`--env BOT_ID=<id>`); a bot whose label already exists in any workspace is kept there; `--run` sends `hermes -p <id>` to the new tab's pane. Never closes or renames existing workspaces/tabs, never starts or stops the herdr server | close the new tabs in herdr |
 | `matrix status\|add BOT [--create]\|off BOT` | `add` runs the Matrix login helper interactively (it prompts for the password; bot-cli never sees it), then marks the registry | `off` |
 | `library list\|show`, `template list\|show\|init` | read the library / copy the built-in template to `~/.config/bots/templates/hermes/NAME` | delete the copy |
 | `avatar show\|set\|reset [--moods]\|init\|sync BOT` | place images in the picture folder and the Hermes `assets/`; a replaced non-generic image is kept as `*.bak-botcli-<ts>`; generic images (known by checksum) are simply replaced | backups |
@@ -110,6 +112,18 @@ directory, `mv` over the original, keep the original mode. Each mutating command
   a desktop runs).
 * Sandbox library / wrappers: accept exactly the registered ids; an unreadable entry fails closed.
 * Desktop helper: bots and ports from `bot list --ids --with desktop` and `bot ports <id>`.
+* Start-up script: desktops from `bot list --tsv --with autostart` (column 1 id, column 8 cdp port).
+  `migrate` sets `autostart = true` for adopted bots that had a desktop; `create` sets `false`.
+* Mood / portrait tools: every registry id is a character; bots with `mood.enabled = true` get the
+  generic SFW vocabulary (the twelve words in `library/appearance/moods.tsv`, each with a generic image),
+  baseline picked from `persona.personality`. Hand-tuned characters keep their own tables.
+* Terminal multiplexer: `bot herdr sync` (see the table above). Portrait/status plugins detect a bot by
+  its id in the pane's command line or by its display name / aliases in the tab label.
+* Window rules: match the window class pattern `<prefix>.hermes.[a-z0-9][a-z0-9_-]*` instead of naming
+  bots, so new ids need no compositor edit.
+* Python tools: `integrations/botreg.py` (stdlib, read-only, never raises; `REG_DIR` can be pinned for
+  daemons). A tool that falls back to a fixed list when bot-cli is missing should treat a present but
+  empty registry as "no bots", not as "use the fixed list".
 
 ## 6. Defaults
 

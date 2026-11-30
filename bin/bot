@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.2.0"
+BOT_VERSION="0.3.0"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -61,7 +61,7 @@ load_host() {
   H[pictures]="$HOME/Pictures"; H[template_bot]="builtin"; H[waybar_signal]=15; H[llm_signal]=14
   H[model.base_url]="http://127.0.0.1:8080/v1"; H[model.name]="local"; H[model.context_length]=32768
   H[image.kind]="openai"; H[image.url]=""; H[image.model]=""; H[image.allow_lan]=false; H[image.timeout]=900
-  H[cmd.matrix_avatar]="bot-matrix-avatar"
+  H[cmd.matrix_avatar]="bot-matrix-avatar"; H[cmd.herdr]="herdr"; H[herdr.session]=""; H[herdr.default_workspace]="bots"
   H[ports.vnc_min]=5910; H[ports.vnc_max]=5949; H[ports.cdp_min]=9333; H[ports.cdp_max]=9372
   H[ports.cdp_offset]=3423   # legacy layout: cdp = vnc + 3423 (5910 -> 9333)
   H[cmd.desktop]="bot-desktop"; H[cmd.access]="bot-access"; H[cmd.sandbox_exec]="bot-sandbox-exec"
@@ -205,7 +205,9 @@ cmd_list() {
   [ "$fmt" = json ] && printf '['
   for id in $(sorted_ids $all); do load_rec "$id" || continue
     [ -n "$group" ] && [ "${R[group]:-default}" != "$group" ] && continue
-    case "$with" in "") ;; sandbox|desktop|matrix|mood) [ "${R[$with.enabled]:-false}" = true ] || continue;; *) die "--with: sandbox|desktop|matrix|mood";; esac
+    case "$with" in "") ;; sandbox|desktop|matrix|mood) [ "${R[$with.enabled]:-false}" = true ] || continue;;
+      autostart) [ "${R[desktop.enabled]:-false}" = true ] && [ "${R[desktop.autostart]:-false}" = true ] || continue;;
+      *) die "--with: sandbox|desktop|matrix|mood|autostart";; esac
     local a acc ds; a=$(access_state "$id"); case "$a" in sandbox) acc=sandbox;; *) acc="FULL $(fmt_dur "${a#full }")";; esac
     ds=$(desk_state)
     case "$fmt" in
@@ -819,11 +821,94 @@ cmd_sandbox() {
 }
 cmd_desktop() {
   need_id_arg "${1:-}"; must_rec "$1"; local sub=${2:-status}
+  if [ "$sub" = autostart ]; then
+    case "${3:-}" in "") printf '%s\n' "${R[desktop.autostart]:-false}"; return 0;;
+      on|true|yes) guard_mut; R[desktop.autostart]=true;; off|false|no) guard_mut; R[desktop.autostart]=false;;
+      *) die "usage: bot desktop BOT autostart [on|off]";; esac
+    [ "${R[desktop.enabled]:-false}" = true ] || warn "$(disp) has no desktop enabled; autostart has no effect until [desktop] enabled = true"
+    save_rec; info "$(disp): desktop autostart ${R[desktop.autostart]} (ai-up starts autostart desktops)"; return 0
+  fi
   [ "${R[desktop.enabled]:-false}" = true ] || die "$(disp) has no desktop (bot edit $BID registry: [desktop] enabled = true)"
   command -v "${H[cmd.desktop]}" >/dev/null || die "desktop helper '${H[cmd.desktop]}' not installed"
   case "$sub" in start|stop|restart|status|view) exec "${H[cmd.desktop]}" "$BID" "$sub";;
     ports) echo "vnc 127.0.0.1:${R[desktop.vnc]}  cdp http://127.0.0.1:${R[desktop.cdp]}";;
-    *) die "usage: bot desktop BOT start|stop|restart|status|view|ports";; esac
+    *) die "usage: bot desktop BOT start|stop|restart|status|view|ports|autostart [on|off]";; esac
+}
+cmd_mood() { # BOT [on|off|status]
+  need_id_arg "${1:-}"; must_rec "$1"
+  case "${2:-status}" in
+    status) printf '%s\n' "${R[mood.enabled]:-false}"; return 0;;
+    on|true|yes) guard_mut; R[mood.enabled]=true;; off|false|no) guard_mut; R[mood.enabled]=false;;
+    *) die "usage: bot mood BOT [on|off|status]";; esac
+  save_rec
+  info "$(disp): mood ${R[mood.enabled]} (hermes-mood --profile $BID; the Matrix lounge picks it up on its next gateway start)"
+}
+
+# ---------------------------------------------------------------- herdr (one workspace per group, one tab per bot)
+HJ=""   # last herdr JSON reply
+herdr_q() { local c=("${H[cmd.herdr]}"); [ -n "${H[herdr.session]:-}" ] && c+=(--session "${H[herdr.session]}"); HJ=$("${c[@]}" "$@" 2>/dev/null) || return 1
+  case "$HJ" in *'"error":'*) return 1;; esac; }
+hj_objs() { printf '%s' "$1" | tr '\n' ' ' | grep -o '{[^{}]*}'; }   # flat JSON objects, one per line
+hj_str() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\(\([^\"\\\\]\|\\\\.\)*\)\".*/\1/p" | head -n1 | sed 's/\\\(.\)/\1/g'; }
+hj_root_pane() { printf '%s' "$1" | tr '\n' ' ' | sed -n 's/.*"root_pane":{[^}]*"pane_id":"\([^"]*\)".*/\1/p'; }
+lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+herdr_ws_label() { [ "$1" = default ] && printf '%s' "${H[herdr.default_workspace]:-bots}" || printf '%s' "$1"; }
+cmd_herdr() {
+  local sub=${1:-status}; shift || true
+  case "$sub" in sync|status|plan) ;; *) die "usage: bot herdr sync|status [--group G] [--run] [--dry-run]";; esac
+  local group="" run=0
+  while [ $# -gt 0 ]; do case "$1" in --group) group=$2; shift;; --run) run=1;; *) die "herdr: unknown option $1";; esac; shift; done
+  [ "$sub" = sync ] && guard_mut
+  local dry=$DRY; [ "$sub" = sync ] || dry=1
+  command -v "${H[cmd.herdr]}" >/dev/null || die "herdr CLI '${H[cmd.herdr]}' not found"
+  herdr_q workspace list || die "herdr server not reachable (start herdr in a terminal first; bot never starts or stops it)"
+  local wsj=$HJ; declare -A WS=() TABWS=() TABID=() WSNAME=()
+  local o w l t
+  while IFS= read -r o; do w=$(hj_str "$o" workspace_id); [ -n "$w" ] || continue; l=$(hj_str "$o" label); WS[$(lc "$l")]=$w; WSNAME[$w]=$l; done < <(hj_objs "$wsj")
+  for w in "${WS[@]}"; do herdr_q tab list --workspace "$w" || continue
+    while IFS= read -r o; do t=$(hj_str "$o" tab_id); [ -n "$t" ] || continue; l=$(lc "$(hj_str "$o" label)")
+      TABWS["$w|$l"]=$t; [ -n "${TABID[$l]:-}" ] || TABID[$l]="$w"; done < <(hj_objs "$HJ"); done
+  local id g created=0 skipped=0 ok=0 prev_g="" wid fresh_tab=""
+  [ "$dry" = 1 ] && info "[dry-run] herdr plan (nothing is changed; existing workspaces, tabs and sessions are never closed):"
+  for id in $(sorted_ids); do load_rec "$id" || continue
+    g=${R[group]:-default}; [ -n "$group" ] && [ "$g" != "$group" ] && continue
+    local wl; wl=$(herdr_ws_label "$g"); local name; name=$(disp); local key; key=$(lc "$name")
+    if [ "$g" != "$prev_g" ]; then prev_g=$g; fresh_tab=""
+      wid=${WS[$(lc "$wl")]:-}
+      [ -n "$wid" ] && info "workspace '$wl' ($wid) for group $g" || info "workspace '$wl' for group $g: missing (created when a tab is needed)"
+    fi
+    if [ -n "$wid" ] && [ -n "${TABWS["$wid|$key"]:-}" ]; then info "  ok    $name: tab ${TABWS["$wid|$key"]}"; ok=$((ok+1)); continue; fi
+    local else_w=${TABID[$key]:-}
+    if [ -n "$else_w" ]; then info "  keep  $name: already has a tab in workspace '${WSNAME[$else_w]:-$else_w}' (left where it is)"; skipped=$((skipped+1)); continue; fi
+    local cmdline="${H[cmd.hermes]} -p $id"
+    if [ "$dry" = 1 ]; then
+      [ -n "$wid" ] || info "  would: ${H[cmd.herdr]} workspace create --label $(sq "$wl") --cwd $(sq "$HOME") --no-focus"
+      info "  would: tab '$name'$([ $run = 1 ] && echo " running: $cmdline" || echo " (shell; add --run to start: $cmdline)")"
+      [ -n "$wid" ] || wid="(new)"; created=$((created+1)); continue
+    fi
+    local tab pane
+    if [ -z "$wid" ]; then
+      herdr_q workspace create --label "$wl" --cwd "$HOME" --no-focus || die "herdr workspace create failed"
+      wid=$(hj_str "$HJ" workspace_id); fresh_tab=$(hj_str "$HJ" tab_id)
+      [ -n "$wid" ] || die "herdr workspace create: no workspace_id in reply"
+      WS[$(lc "$wl")]=$wid; WSNAME[$wid]=$wl; info "  created workspace '$wl' ($wid)"
+      pane=$(hj_root_pane "$HJ")
+      tab=$fresh_tab; fresh_tab=""
+      herdr_q tab rename "$tab" "$name" >/dev/null || warn "could not label tab $tab"
+    else
+      herdr_q tab create --workspace "$wid" --cwd "$HOME" --label "$name" --env "BOT_ID=$id" --no-focus || die "herdr tab create failed for $name"
+      tab=$(hj_str "$HJ" tab_id); pane=$(hj_root_pane "$HJ")
+    fi
+    TABWS["$wid|$key"]=$tab; TABID[$key]=$wid
+    info "  created tab '$name' ($tab)"; created=$((created+1))
+    if [ $run = 1 ]; then
+      if [ -n "$pane" ]; then herdr_q pane run "$pane" "$cmdline" && info "    started: $cmdline" || warn "could not start '$cmdline' in $pane"
+      else warn "no root pane id for $tab; start it yourself: $cmdline"; fi
+    fi
+  done
+  info "$([ "$dry" = 1 ] && echo "plan" || echo "done"): $ok ok, $created $([ "$dry" = 1 ] && echo "to create" || echo created), $skipped kept elsewhere"
+  [ "$dry" = 1 ] && [ "$sub" = sync ] && [ $created -gt 0 ] && info "run without --dry-run to apply: bot herdr sync$([ -n "$group" ] && echo " --group $group")$([ $run = 1 ] && echo " --run")"
+  return 0
 }
 cmd_matrix() {
   local sub=${1:-status}; shift || true
@@ -888,6 +973,17 @@ cmd_doctor() {
   local bd; bd=$(command -v "${H[cmd.desktop]}" 2>/dev/null); [ -n "$bd" ] && for f in "$bd" "$bd".*hold; do [ -f "$f" ] || continue
     grep -q '.config/bots/bots.d' "$f" && ok "${f##*/} reads the registry" || meh "${f##*/} uses a hardcoded port table"; done
   local se; se=$(command -v "${H[cmd.sandbox_exec]}" 2>/dev/null); [ -n "$se" ] && { grep -q 'profiles/\[a-z\]+/' "$se" && meh "${se##*/}: snapshot regex only matches [a-z]+ ids (new bot-xxxxxx ids need [a-z0-9_-]+)" || ok "${se##*/} accepts generated ids"; }
+  local hb="$HOME/.local/bin" ln
+  for ln in "ai-up:list --tsv --with autostart:starts bot desktops from a fixed list" "hermes-mood:config/bots/bots.d:knows only its built-in characters" \
+            "hermes-portrait:config/bots/bots.d:knows only its built-in characters" "hermes-portrait-menu:config/bots/bots.d:lists fixed characters" \
+            "herdr-portrait:config/bots/bots.d:detects only its built-in characters"; do
+    IFS=: read -r f pat msg <<<"$ln"; [ -f "$hb/$f" ] || continue
+    grep -q -- "$pat" "$hb/$f" && ok "$f reads the registry" || meh "$f $msg (not registry-aware)"; done
+  local bm="$HOME/.local/share/bot-lounge/botmatrix.py"
+  [ -f "$bm" ] && { grep -q 'lounge_registry' "$bm" && ok "bot-matrix reads the registry" || meh "bot-matrix uses a fixed bot tuple"; }
+  local nk="$HOME/.config/niri/config.kdl"
+  [ -f "$nk" ] && grep -q 'hermes\\\.(' "$nk" && meh "niri window rules name Hermes bots one by one (use hermes\\.[a-z0-9][a-z0-9_-]*)"
+  command -v "${H[cmd.herdr]}" >/dev/null 2>&1 && ok "herdr found (bot herdr status)"
   local o; o=$(cmd_orphans list); [ -n "$o" ] && meh "Hermes profiles not in the registry: $(printf '%s' "$o" | awk '{print $1}' | tr '\n' ' ')(bot orphans)"
   info "result: $nfail fail, $nwarn warn"; [ $nfail = 0 ]
 }
@@ -1133,7 +1229,7 @@ cmd_menu() {
 usage() { cat <<EOF
 bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
 
-  bot list [--json|--tsv|--ids] [--all] [--group G] [--with sandbox|desktop|matrix|mood]
+  bot list [--json|--tsv|--ids] [--all] [--group G] [--with sandbox|desktop|matrix|mood|autostart]
   bot show BOT [KEY]                 registry entry + live state
   bot create NAME [--role R] [--personality P] [--presence feminine|masculine|neutral] [--group G]
              [--template T | --from BOT | --no-template] [--avatar FILE] [--matrix|--no-matrix]
@@ -1152,7 +1248,9 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot group list | set BOT GROUP | rename OLD NEW
   bot enable|disable BOT
   bot sandbox BOT status|lock|unlock [--for DUR]|toggle|ensure|reset
-  bot desktop BOT start|stop|restart|status|view|ports
+  bot desktop BOT start|stop|restart|status|view|ports|autostart [on|off]
+  bot mood BOT [on|off|status]       generic SFW mood (hermes-mood, portraits, lounge) for a bot
+  bot herdr status | sync [--group G] [--run]   one herdr workspace per group, one tab per bot
   bot matrix status | add BOT [--create] | avatar BOT [FILE] | off BOT
   bot doctor [BOT]   bot apply [BOT]   bot orphans [list|archive PROFILE]
   bot migrate [--dry-run|--write] [--force]    adopt existing Hermes profiles
@@ -1177,6 +1275,7 @@ main() {
     doctor) cmd_doctor "$@";; apply) cmd_apply "$@";; orphans) cmd_orphans "$@";;
     migrate) cmd_migrate "$@";; migrate-ids) cmd_migrate_ids "$@";; export) cmd_export "$@";; import) cmd_import "$@";;
     library|lib) cmd_library "$@";; template|templates) cmd_template "$@";; avatar) cmd_avatar "$@";; appearance|look) cmd_appearance "$@";;
+    mood) cmd_mood "$@";; herdr) cmd_herdr "$@";;
     menu) cmd_menu;; waybar) cmd_waybar;; rows) cmd_rows;; services) cmd_services;; lock-all) cmd_lock_all;;
     version|--version) echo "bot $BOT_VERSION";; help|-h|--help) usage;;
     *) usage >&2; exit 2;;

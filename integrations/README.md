@@ -36,9 +36,40 @@ when at least one bot desktop is running. `bot` sends `SIGRTMIN+15` after change
 * `bot services` prints one line per bot desktop in a `name port kind expect key=value...` format
   (`botdesk=<id> hide_down=yes`), suitable for a service-registry panel that hides rows while down.
 
+## Start-up script
+
+```sh
+for b in $(bot list --ids --with autostart); do bot-desktop "$b" start; done
+```
+
+## herdr
+
+`bot herdr status` prints the plan; `bot herdr sync [--group G] [--run]` creates one workspace per group
+and one tab per bot. Existing workspaces, tabs and sessions are never closed.
+
+## Window rules (niri example)
+
+```kdl
+window-rule {
+    match app-id=r#"^com\.example\.hermes\.[a-z0-9][a-z0-9_-]*$"#
+    open-floating true
+}
+```
+
 ## Python helpers
 
-The registry is strict TOML, so Python 3.11+ can read it with `tomllib`:
+`botreg.py` (in this directory, installed to `~/.local/share/bot-cli/integrations/`) reads the registry
+with the standard library only:
+
+```python
+import os, sys
+sys.path.append(os.path.expanduser("~/.local/share/bot-cli/integrations"))
+import botreg
+botreg.ids(need="matrix")      # enabled bots with [matrix] enabled = true
+botreg.present()               # False when this host has no registry at all
+```
+
+The registry is also strict TOML, so Python 3.11+ can read it with `tomllib`:
 
 ```python
 import os, tomllib

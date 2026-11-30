@@ -1,3 +1,5 @@
 *.bak-*
 *.tmp
 /bots-export-*/
+__pycache__/
+*.pyc

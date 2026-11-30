@@ -44,6 +44,10 @@ bot rename ada "Ada Lovelace"         # display name only; old name kept as an a
 bot group set ada research
 bot sandbox ada status|unlock --for 30m|lock|reset
 bot desktop ada start|view|stop|status
+bot desktop ada autostart on|off      # start this desktop from your "bring everything up" script
+bot mood ada on|off                   # generic SFW mood system (12 words with generic portraits)
+bot herdr status                      # plan: one herdr workspace per group, one tab per bot
+bot herdr sync [--group G] [--run]    # create what is missing (never closes anything); --run starts `hermes -p <id>`
 bot disable ada | bot enable ada
 bot delete ada                        # archive (default); --purge asks you to type the id
 bot restore ~/.local/share/bot-cli/archive/bot-3f9a1c-20260101T000000Z
@@ -82,7 +86,12 @@ bot menu                              # bemenu picker: chat, desktop, access, ed
 
 * `bot waybar` - JSON for one Waybar custom module (all bots, no per-bot config). See `integrations/`.
 * `bot rows` / `bot services` - lines for dmenu/bemenu-style panels.
-* `bot list --json|--tsv|--ids` - for anything else.
+* `bot list --json|--tsv|--ids [--with sandbox|desktop|matrix|mood|autostart]` - for anything else
+  (a start-up script starts `bot list --ids --with autostart` desktops).
+* `integrations/botreg.py` - stdlib Python reader of the registry for Python tools (`botreg.ids(need="matrix")`).
+* `bot herdr sync` - [herdr](https://herdr.dev) 0.9.5+: one workspace per group (`default` -> `bots`),
+  one tab per enabled bot, labelled with its display name. A bot that already has a tab with that label
+  in any workspace is left where it is. Dry run with `bot herdr status` or `--dry-run`.
 
 ## Sync interface
 

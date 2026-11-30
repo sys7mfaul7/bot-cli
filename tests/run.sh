@@ -168,4 +168,49 @@ if command -v python3 >/dev/null && command -v curl >/dev/null; then
   chk "matrix helper never prints the token" '! echo "$mo" | grep -q tok-123'
   kill $MPID 2>/dev/null
 fi
+# ---------------------------------------------------------------- autostart / mood / botreg / herdr
+chk "list --with autostart (migrated legacy bots keep autostart)" '"$B" list --ids --with autostart | grep -qx alpha'
+"$B" desktop alpha autostart off >/dev/null 2>&1
+chk "desktop autostart off" '! "$B" list --ids --with autostart | grep -qx alpha && [ "$("$B" desktop alpha autostart)" = false ]'
+"$B" desktop alpha autostart on >/dev/null 2>&1
+chk "desktop autostart on" '"$B" list --ids --with autostart | grep -qx alpha'
+"$B" mood bravo on >/dev/null 2>&1
+chk "mood on" '[ "$("$B" mood bravo)" = true ] && "$B" list --ids --with mood | grep -qx bravo'
+if [ $HAVE_PY = 1 ]; then
+  chk "botreg reads the registry like bot list" '[ "$(python3 "$ROOT/integrations/botreg.py" ids)" = "$("$B" list --ids)" ]'
+  chk "botreg --with autostart matches" '[ "$(python3 "$ROOT/integrations/botreg.py" ids --with autostart)" = "$("$B" list --ids --with autostart)" ]'
+  chk "botreg names" 'python3 "$ROOT/integrations/botreg.py" names | grep -q "^bravo	bravo"'
+fi
+HD="$T/herdr"; mkdir -p "$HD"; : >"$HD/log"
+printf 'w1\t~\n' >"$HD/ws"; printf 'w1\tw1:t1\tAlpha\n' >"$HD/tabs"; echo 5 >"$HD/n"
+cat >"$HOME/.local/bin/herdr" <<X
+#!/bin/sh
+D="$HD"; echo "\$*" >>"\$D/log"
+n=\$(cat "\$D/n"); n=\$((n+1)); echo \$n >"\$D/n"
+lab() { while [ \$# -gt 0 ]; do [ "\$1" = --label ] && { echo "\$2"; return; }; shift; done; }
+case "\$1 \$2" in
+  "workspace list") printf '{"id":"x","result":{"type":"workspace_list","workspaces":['; sep=; while IFS='	' read -r w l; do printf '%s{"label":"%s","workspace_id":"%s"}' "\$sep" "\$l" "\$w"; sep=,; done <"\$D/ws"; echo ']}}';;
+  "tab list") w=\$4; printf '{"id":"x","result":{"tabs":['; sep=; while IFS='	' read -r tw t l; do [ "\$tw" = "\$w" ] || continue; printf '%s{"label":"%s","tab_id":"%s","workspace_id":"%s"}' "\$sep" "\$l" "\$t" "\$tw"; sep=,; done <"\$D/tabs"; echo '],"type":"tab_list"}}';;
+  "workspace create") w=w\$n; l=\$(lab "\$@"); printf '%s\t%s\n' "\$w" "\$l" >>"\$D/ws"; printf '%s\t%s:t1\t%s\n' "\$w" "\$w" "" >>"\$D/tabs"
+     echo '{"id":"x","result":{"type":"workspace_created","workspace":{"label":"'"\$l"'","workspace_id":"'\$w'"},"tab":{"tab_id":"'\$w':t1","workspace_id":"'\$w'"},"root_pane":{"agent_status":"unknown","pane_id":"'\$w':p1","scroll":{"offset_from_bottom":0},"tab_id":"'\$w':t1"}}}';;
+  "tab create") w=\$4; l=\$(lab "\$@"); t=\$w:t\$n; printf '%s\t%s\t%s\n' "\$w" "\$t" "\$l" >>"\$D/tabs"
+     echo '{"id":"x","result":{"type":"tab_created","tab":{"label":"'"\$l"'","tab_id":"'\$t'"},"root_pane":{"pane_id":"'\$w':p'\$n'","tab_id":"'\$t'"}}}';;
+  "tab rename") t=\$3; shift 3; awk -F'\t' -v OFS='\t' -v t="\$t" -v l="\$*" '\$2==t{\$3=l}1' "\$D/tabs" >"\$D/tabs.n" && mv "\$D/tabs.n" "\$D/tabs"; echo '{"id":"x","result":{}}';;
+  "pane run") echo '{"id":"x","result":{}}';;
+  *) echo '{"id":"x","error":{"message":"unsupported"}}'; exit 1;;
+esac
+X
+chmod +x "$HOME/.local/bin/herdr"; export PATH="$HOME/.local/bin:$PATH"
+ho=$("$B" herdr sync --dry-run 2>&1)
+chk "herdr dry-run keeps a tab that lives elsewhere" 'echo "$ho" | grep -q "keep  Alpha: already has a tab in workspace .~."'
+chk "herdr dry-run plans the workspace + tabs" 'echo "$ho" | grep -q "would: herdr workspace create --label .bots." && echo "$ho" | grep -q "tab .Bravo."'
+chk "herdr dry-run changed nothing" '! grep -q "create\|rename\|pane run" "$HD/log"'
+ho=$("$B" herdr sync --run 2>&1)
+chk "herdr sync creates workspace bots" 'grep -q "workspace create --label bots" "$HD/log" && grep -q "	bots$" "$HD/ws"'
+chk "herdr first bot takes the new workspace tab" 'grep -q "tab rename w[0-9]*:t1 Bravo" "$HD/log"'
+chk "herdr --run starts the bot chat in its pane" 'grep -q "pane run w[0-9]*:p1 hermes -p bravo" "$HD/log"'
+nt=$(wc -l <"$HD/tabs"); ho2=$("$B" herdr sync 2>&1)
+chk "herdr sync is idempotent" '[ "$(wc -l <"$HD/tabs")" = "$nt" ] && echo "$ho2" | grep -q "0 created"'
+chk "herdr never closes anything" '! grep -q "close\|stop\|kill" "$HD/log"'
+
 exit $fail

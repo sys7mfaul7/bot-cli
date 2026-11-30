@@ -30,7 +30,7 @@ deps() {
   [ -d /gnu/store ] && say "  note  Guix system: install missing packages yourself (bot-cli never runs guix or sudo)"
   return $miss
 }
-files() { (cd "$SRC" && find bin templates examples integrations library avatars -type f ! -name '*.orig' 2>/dev/null; echo install.sh; echo README.md; echo DESIGN.md; echo LICENSE; echo VERSION) | sort -u; }
+files() { (cd "$SRC" && find bin templates examples integrations library avatars -type f ! -name '*.orig' ! -name '*.pyc' 2>/dev/null; echo install.sh; echo README.md; echo DESIGN.md; echo LICENSE; echo VERSION) | sort -u; }
 
 install_files() {
   say "installing into $DEST"
