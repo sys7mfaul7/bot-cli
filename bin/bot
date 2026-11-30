@@ -1163,12 +1163,11 @@ Global: --dry-run  --yes
 EOF
 }
 main() {
-  local args=() a; for a in "$@"; do case "$a" in --dry-run|-n) DRY=1; args+=("$a");; --yes|-y) YES=1;; *) args+=("$a");; esac; done
+  local args=() a; for a in "$@"; do case "$a" in --dry-run|-n) DRY=1;; --yes|-y) YES=1;; --write) DRY=0; args+=("$a");; *) args+=("$a");; esac; done
   set -- "${args[@]+"${args[@]}"}"
   load_host
   local c=${1:-help}; shift || true
-  # --dry-run is consumed globally except where a subcommand parses it itself
-  if [ "$c" != migrate ]; then local b=(); for a in "$@"; do [ "$a" = --dry-run ] || [ "$a" = -n ] || b+=("$a"); done; set -- "${b[@]+"${b[@]}"}"; fi
+  # --dry-run / -n anywhere on the line is global (migrate is a dry run unless --write)
   [ -d "$REG" ] || { case "$c" in help|-h|--help|version) ;; *) mkdir -p "$REG" && chmod 700 "$CFG" "$REG";; esac; }
   case "$c" in
     list|ls) cmd_list "$@";; show|get) cmd_show "$@";; ports) cmd_ports "$@";; resolve) cmd_resolve "$@";;

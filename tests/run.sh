@@ -9,6 +9,8 @@ unset HERMES_HOME HERMES_REAL_HOME
 B="$ROOT/bin/bot"; fail=0
 ok() { printf 'ok   %s\n' "$*"; }; no() { printf 'FAIL %s\n' "$*"; fail=1; }
 chk() { if eval "$2"; then ok "$1"; else no "$1"; fi; }
+same() { [ -f "$1" ] && [ -f "$2" ] && [ "$(sha256sum <"$1")" = "$(sha256sum <"$2")" ]; }
+HAVE_PY=0; command -v python3 >/dev/null && HAVE_PY=1
 
 mkprof() { local id=$1 cdp=$2 title=$3 p="$HOME/.hermes/profiles/$1"; mkdir -p "$p/memories" "$p/skills/web/search"
   printf 'model:\n  base_url: http://127.0.0.1:8095/v1\ndisplay:\n  skin: %s\nplugins:\n  enabled:\n    - honcho\n    - bot-sandbox\n\nbrowser:\n  backend: off\n  cdp_url: http://127.0.0.1:%s\nterminal:\n  backend: local\n  command_wrapper: %s/.local/bin/bot-sandbox-exec %s   # comment\n  cwd: %s/bots/%s/workspace\n' "$id" "$cdp" "$HOME" "$id" "$HOME" "$id" >"$p/config.yaml"
@@ -38,6 +40,7 @@ mkdir -p "$HOME/.local/share/bot-sandbox/plugin"; echo x >"$HOME/.local/share/bo
 out=$("$B" migrate --dry-run 2>&1); chk "migrate dry-run finds 2" 'echo "$out" | grep -q "2 bot(s) found"'
 chk "migrate dry-run skips scratch" 'echo "$out" | grep -q "scratch(no config.yaml"'
 chk "dry-run wrote nothing" '[ -z "$(ls "$HOME/.config/bots/bots.d" 2>/dev/null)" ]'
+chk "global --dry-run before the command" '"$B" --dry-run create Zulu 2>&1 | grep -q "creating Zulu" && ! "$B" resolve zulu >/dev/null 2>&1'
 "$B" migrate --write >/dev/null 2>&1
 chk "registry written" '[ -f "$HOME/.config/bots/bots.d/alpha.toml" ] && [ -f "$HOME/.config/bots/bots.d/bravo.toml" ]'
 chk "host.toml written" '[ -f "$HOME/.config/bots/host.toml" ]'
@@ -50,8 +53,8 @@ if command -v python3 >/dev/null; then
 fi
 chk "doctor passes" '"$B" doctor >/dev/null 2>&1'
 chk "list tsv" '[ "$("$B" list --tsv | wc -l)" = 2 ]'
-chk "list json" '"$B" list --json | python3 -c "import json,sys; assert len(json.load(sys.stdin))==2"'
-chk "waybar json" '"$B" waybar | python3 -c "import json,sys; d=json.load(sys.stdin); assert \"locked\" in d[\"class\"]"'
+[ $HAVE_PY = 1 ] && chk "list json" '"$B" list --json | python3 -c "import json,sys; assert len(json.load(sys.stdin))==2"'
+[ $HAVE_PY = 1 ] && chk "waybar json" '"$B" waybar | python3 -c "import json,sys; d=json.load(sys.stdin); assert \"locked\" in d[\"class\"]"'
 mkdir -p "$HOME/.local/state/bot-access"; printf '{"mode": "full", "since": 1, "until": %s}' "$(( $(date +%s) + 600 ))" >"$HOME/.local/state/bot-access/alpha.json"
 chk "waybar shows FULL" '"$B" waybar | grep -q "Alpha 9m\|Alpha 10m"'
 chk "rows show full row" '"$B" rows | grep -q "^access:alpha"'
@@ -110,7 +113,7 @@ chk "env starter 600, no values" '[ "$(stat -c %a "$fp/.env")" = 600 ] && [ -f "
 chk "registry persona" '[ "$("$B" show "$fid" persona.role)" = technician ] && [ "$("$B" show "$fid" template)" = builtin:default ]'
 if command -v python3 >/dev/null; then chk "builtin config is YAML" 'python3 -c "import sys,yaml; yaml.safe_load(open(sys.argv[1]))" "$fp/config.yaml" 2>/dev/null || ! python3 -c "import yaml" 2>/dev/null'; fi
 chk "generic avatar installed" '[ -f "$HOME/Pictures/$fid/avatar.png" ] && [ -f "$fp/assets/avatar.png" ] && [ -f "$fp/assets/portrait.jpg" ] && [ "$(ls "$HOME/Pictures/$fid/moods" | wc -l)" = 12 ]'
-chk "generic avatar is the feminine set" 'cmp -s "$HOME/Pictures/$fid/avatar.png" "$ROOT/avatars/generic/feminine/avatar.png"'
+chk "generic avatar is the feminine set" 'same "$HOME/Pictures/$fid/avatar.png" "$ROOT/avatars/generic/feminine/avatar.png"'
 chk "avatar show" '"$B" avatar show "$fid" | grep -q "generic .*avatar.png"'
 chk "unknown role refused" '! "$B" create Golf --role astronaut >/dev/null 2>&1'
 chk "library list" '"$B" library list | grep -q "technician" && "$B" library list examples | grep -q "01-friendly-professional"'
@@ -126,12 +129,12 @@ sed -i 's/^template_bot = .*/template_bot = "builtin"/' "$HT"
 # avatar set / reset
 cp "$ROOT/avatars/generic/masculine/moods/curious.png" "$T/custom.png"; printf 'x' >>"$T/custom.png"
 "$B" avatar set "$fid" "$T/custom.png" >/dev/null
-chk "avatar set" 'cmp -s "$T/custom.png" "$HOME/Pictures/$fid/avatar.png" && cmp -s "$T/custom.png" "$fp/assets/avatar.png" && [ "$("$B" show "$fid" ui.avatar)" = custom ]'
+chk "avatar set" 'same "$T/custom.png" "$HOME/Pictures/$fid/avatar.png" && same "$T/custom.png" "$fp/assets/avatar.png" && [ "$("$B" show "$fid" ui.avatar)" = custom ]'
 chk "avatar set rejects non-image" '! "$B" avatar set "$fid" "$HT" >/dev/null 2>&1'
 "$B" avatar reset "$fid" >/dev/null
-chk "avatar reset keeps backup" 'cmp -s "$HOME/Pictures/$fid/avatar.png" "$ROOT/avatars/generic/feminine/avatar.png" && ls "$HOME/Pictures/$fid/" | grep -q "avatar.png.bak-botcli-"'
+chk "avatar reset keeps backup" 'same "$HOME/Pictures/$fid/avatar.png" "$ROOT/avatars/generic/feminine/avatar.png" && ls "$HOME/Pictures/$fid/" | grep -q "avatar.png.bak-botcli-"'
 cp "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png"; "$B" avatar init "$fid" >/dev/null
-chk "avatar init keeps custom moods" 'cmp -s "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png"'
+chk "avatar init keeps custom moods" 'same "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png"'
 chk "matrix avatar needs a terminal" '"$B" matrix avatar "$fid" </dev/null 2>&1 | grep -q "Matrix is off"'
 # appearance
 chk "appearance refuses NSFW" '"$B" appearance "$fid" --prompt "nude beach" 2>&1 | grep -q "not safe for work"'
@@ -150,7 +153,7 @@ if command -v python3 >/dev/null && command -v curl >/dev/null; then
   "$B" appearance "$fid" --prompt "short curly hair, green scarf" --moods --seed 42 >"$T/gen.txt" 2>&1 || no "appearance run: $(tail -3 "$T/gen.txt")"
   chk "appearance saved <id>_sdlocal_ portrait" 'ls "$HOME/Pictures/$fid/" | grep -Eq "^${fid}_sdlocal_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}\.png$"'
   chk "request is SFW with negative prompt + seed" 'grep -q "safe for work" "$T/req.log" && grep -q "negative_prompt" "$T/req.log" && grep -q "\\\\\"seed\\\\\": 42" "$T/req.log"'
-  chk "moods replaced generic, kept custom" '! cmp -s "$HOME/Pictures/$fid/moods/tender.png" "$ROOT/avatars/generic/feminine/moods/tender.png" && cmp -s "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png" && ls "$HOME/Pictures/$fid/moods/_sdlocal/"*/sad.png >/dev/null'
+  chk "moods replaced generic, kept custom" '! same "$HOME/Pictures/$fid/moods/tender.png" "$ROOT/avatars/generic/feminine/moods/tender.png" && same "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png" && ls "$HOME/Pictures/$fid/moods/_sdlocal/"*/sad.png >/dev/null'
   chk "appearance recorded" '[ "$("$B" show "$fid" ui.appearance_seed)" = 42 ]'
   # ComfyUI path
   printf '{"3": {"class_type": "KSampler", "inputs": {"seed": {{SEED}}, "text": "{{PROMPT}}", "neg": "{{NEGATIVE}}", "w": {{WIDTH}}, "h": {{HEIGHT}}}}}\n' >"$T/wf.json"
