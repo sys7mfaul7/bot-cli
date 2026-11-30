@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.5.1"
+BOT_VERSION="0.6.0"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -706,37 +706,926 @@ cmd_provision() { # existing registry entry (e.g. imported) -> profile/sandbox/c
 # ---------------------------------------------------------------- delete / restore / orphans
 proc_uses_profile() { local id=$1 d c; for d in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
     case "$c" in *"hermes"*" -p $id "*|*"hermes"*" -p $id"|*"--profile $id"*) echo "${d#/proc/}"; return 0;; esac; done; return 1; }
-cmd_delete() {
-  guard_mut; local purge=0 q=""; while [ $# -gt 0 ]; do case "$1" in --purge) purge=1;; -*) die "delete: unknown option $1";; *) q=$1;; esac; shift; done
-  need_id_arg "$q"; must_rec "$q"; local id=$BID n; n=$(disp)
-  local pid; if pid=$(proc_uses_profile "$id"); then die "$n is running (pid $pid). Close its tab/session first."; fi
-  [ "${R[matrix.enabled]:-false}" = true ] && warn "$n is on Matrix: stop it there first (bot-matrix) or it will keep its login until the gateway re-reads profiles"
-  local dest="$ARCH/$id-$TS"
-  info "will $([ $purge = 1 ] && echo PERMANENTLY DELETE || echo "archive to $dest"):"
-  local items=("$(regfile "$id")" "$(pdir "$id")" "$(sbdir "$id")" "$HOME/.config/$id-desktop" "$HOME/.local/share/$id-desktop" "$HOME/.local/state/$id-desktop" "$HOME/.local/state/bot-access/$id.json")
-  local it; for it in "${items[@]}"; do [ -e "$it" ] && info "  $it"; done
-  [ "$DRY" = 1 ] && return 0
-  if [ $YES != 1 ]; then
-    if [ $purge = 1 ]; then printf 'type the id (%s) to purge: ' "$id"; local a; read -r a; [ "$a" = "$id" ] || die "aborted"
-    else printf 'archive %s (%s)? [y/N] ' "$n" "$id"; local a; read -r a; case "$a" in y|Y|yes) ;; *) die "aborted";; esac; fi
-  elif [ $purge = 1 ]; then die "--purge needs the interactive confirmation (no --yes)"; fi
-  command -v "${H[cmd.access]}" >/dev/null && "${H[cmd.access]}" "$id" sandbox >/dev/null 2>&1
-  command -v "${H[cmd.desktop]}" >/dev/null && "${H[cmd.desktop]}" "$id" stop >/dev/null 2>&1
-  mkdir -p "$dest"; chmod 700 "$ARCH" "$dest"
-  local i=0; for it in "${items[@]}"; do [ -e "$it" ] || continue; i=$((i+1))
-    printf '%s\t%s\n' "$i" "$it" >>"$dest/MANIFEST.tsv"; mv "$it" "$dest/$i.${it##*/}" || die "move failed: $it (partial archive in $dest)"; done
-  printf 'id=%s\nname=%s\narchived=%s\nhost=%s\n' "$id" "$n" "$TS" "${H[host]}" >"$dest/INFO"
-  if [ $purge = 1 ]; then rm -rf "$dest"; info "purged $n ($id)"; else info "archived $n ($id) -> $dest   (undo: bot restore $dest)"; fi
-  txn_log "$([ $purge = 1 ] && echo purge || echo delete)" "$id $dest"
-  refresh_bars
-  info "optional (your terminal): ${H[cmd.hermes]} profile purge-identity $id   # drops gateway routing rows for the removed profile"
+# ---------------------------------------------------------------- backup / restore (0.6.0): full bot .tgz
+# A backup is a gzipped ustar with MANIFEST.toml + FILES.tsv (sha256, mode) and every
+# bot-related tree. .env is stored as-is, mode 600; contents are never printed.
+# Honcho on this deployment is one shared API/Postgres; we export only this
+# workspace via the v3 API (never a full pg_dump).
+BAKDIR_DEFAULT="$HOME/bot-backups"
+BAK_FORMAT="bot-cli-backup"
+BAK_SCHEMA=1
+
+bak_dir() { printf '%s' "${BOT_BACKUP_DIR:-$BAKDIR_DEFAULT}"; }
+
+sha256_file() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+file_mode() { stat -c '%a' "$1" 2>/dev/null || printf '644'; }
+file_type() { # FILE -> file|dir|link
+  if [ -L "$1" ]; then printf 'link'; elif [ -d "$1" ]; then printf 'dir'; else printf 'file'; fi
 }
+
+# Prefer system tar+gzip; otherwise a POSIX ustar + stored-gzip writer (valid .tgz, no compression).
+have_gzip() { command -v gzip >/dev/null 2>&1 && gzip --version >/dev/null 2>&1; }
+have_tar() { command -v tar >/dev/null 2>&1 && have_gzip && tar --version >/dev/null 2>&1; }
+
+# CRC-32 (gzip) of stdin, print 8 hex digits lowercase. awk, binary-safe via od.
+crc32_hex() {
+  # Portable awk (mawk has no and/xor/rshift). Gzip CRC-32.
+  od -An -v -tu1 | awk '
+    function band(a,b,  r,p,i){ a=int(a); b=int(b); if(a<0)a+=4294967296; if(b<0)b+=4294967296; r=0; p=1; for(i=0;i<32;i++){ if(int(a/p)%2 && int(b/p)%2) r+=p; p*=2 } return r }
+    function bxor(a,b,  r,p,i,x,y){ a=int(a); b=int(b); if(a<0)a+=4294967296; if(b<0)b+=4294967296; r=0; p=1; for(i=0;i<32;i++){ x=int(a/p)%2; y=int(b/p)%2; if(x+y==1) r+=p; p*=2 } return r }
+    function rsh(a,n){ a=int(a); if(a<0)a+=4294967296; while(n-- > 0) a=int(a/2); return a }
+    BEGIN{
+      for(i=0;i<256;i++){ c=i; for(k=0;k<8;k++) c = band(c,1) ? bxor(rsh(c,1), 3988292384) : rsh(c,1); t[i]=c }
+      crc=4294967295
+    }
+    { for(i=1;i<=NF;i++) crc = bxor(t[bxor(band(crc,255), $i)], rsh(crc,8)) }
+    END{ crc=bxor(crc,4294967295); printf "%08x\n", crc }
+  '
+}
+
+_gzip_u32le() { # hex8 or decimal
+  local n=$1 i b
+  case "$n" in *[!0-9]*) n=$((16#$n));; esac
+  for i in 0 1 2 3; do b=$(( (n >> (8*i)) & 255 )); printf "\\$(printf '%03o' "$b")"; done
+}
+
+gzip_store() { # stdin raw -> stdout gzip
+  local raw crc isize off sz last
+  raw=$(mktemp) || return 1
+  cat >"$raw"
+  isize=$(wc -c <"$raw"); isize=${isize// /}
+  crc=$(crc32_hex <"$raw")
+  printf '\037\213\010\000\000\000\000\000\000\377'
+  if [ "$isize" -eq 0 ]; then
+    printf '\001\000\000\377\377'
+  else
+    off=0
+    while [ "$off" -lt "$isize" ]; do
+      sz=$((isize - off)); [ "$sz" -gt 65535 ] && sz=65535
+      if [ $((off + sz)) -ge "$isize" ]; then last=1; else last=0; fi
+      printf "\\$(printf '%03o' "$last")"
+      printf "\\$(printf '%03o' $((sz & 255)))\\$(printf '%03o' $(( (sz >> 8) & 255 )))"
+      printf "\\$(printf '%03o' $(( (~sz) & 255 )))\\$(printf '%03o' $(( ((~sz) >> 8) & 255 )))"
+      dd if="$raw" bs=1 skip="$off" count="$sz" status=none 2>/dev/null
+      off=$((off + sz))
+    done
+  fi
+  _gzip_u32le "$crc"
+  _gzip_u32le "$isize"
+  rm -f "$raw"
+}
+
+# Decode a stored-block gzip (our writer). Real deflate needs gzip(1).
+gzip_store_dec() { # FILE -> raw on stdout; returns 1 if not stored-deflate
+  local f=$1
+  [ -f "$f" ] || return 1
+  # Use python if present for robustness? stay bash: if gzip exists, use it.
+  if have_gzip; then gzip -dc "$f"; return $?; fi
+  local magic
+  magic=$(dd if="$f" bs=1 count=10 status=none 2>/dev/null | od -An -tx1)
+  echo "$magic" | grep -q '1f  *8b  *08' || return 1
+  # Fallback stored-only decoder (skip 10-byte header, read blocks, skip 8-byte trailer)
+  od -An -v -tu1 -j 10 "$f" | awk 'BEGIN{n=0}
+    { for(i=1;i<=NF;i++){ b[n++]=$i } }
+    END{
+      i=0
+      while(i<n-8){
+        last=int(b[i])%2; typ=int(b[i]/2)%4; i++
+        if(typ!=0){ exit 2 }
+        len=b[i]+b[i+1]*256; i+=4
+        for(j=0;j<len && i<n;j++){ printf "%c", b[i++] }
+        if(last) break
+      }
+    }'
+}
+
+# POSIX ustar of a directory tree (relative paths). stdin unused; $1 is root dir.
+ustar_pack() { # ROOT -> ustar on stdout
+  local root=$1
+  (cd "$root" && find . -print0) | while IFS= read -r -d '' p; do
+    [ "$p" = . ] && continue
+    ustar_member "$root" "${p#./}"
+  done
+  # two empty 512-byte blocks
+  dd if=/dev/zero bs=512 count=2 status=none 2>/dev/null
+}
+
+ustar_oct() { # VAL WIDTH (including NUL)
+  local v=$1 w=$2
+  printf "%0*o" $((w-1)) "$v"; printf '\0'
+}
+
+ustar_member() { # ROOT REL
+  local root=$1 rel=$2 path="$1/$2" typ mode size mtime name prefix="" link="" hdr chk i s
+  name=$rel
+  if [ ${#name} -gt 100 ]; then
+    # split at a slash so name<=100, prefix<=155
+    prefix=${name%/*}; name=${rel##*/}
+    if [ ${#name} -gt 100 ] || [ ${#prefix} -gt 155 ]; then
+      warn "backup: path too long for ustar, skipped: $rel"
+      return 0
+    fi
+    # try a better split if prefix too long or name is only basename of a long path
+    if [ "$prefix/$name" != "$rel" ] || [ ${#prefix} -gt 155 ]; then
+      prefix=""; name="$rel"
+      local i c
+      for ((i=${#rel}-100; i>0; i--)); do
+        c=${rel:i:1}; [ "$c" = / ] || continue
+        prefix=${rel:0:i}; name=${rel:i+1}
+        [ ${#prefix} -le 155 ] && [ ${#name} -le 100 ] && [ -n "$name" ] && break
+        prefix=""; name="$rel"
+      done
+      [ ${#name} -le 100 ] && [ ${#prefix} -le 155 ] || { warn "backup: path too long for ustar, skipped: $rel"; return 0; }
+    fi
+  fi
+  if [ -L "$path" ]; then typ=2; size=0; link=$(readlink "$path"); mode=0777
+  elif [ -d "$path" ]; then typ=5; size=0; mode=$(printf '%o' 0$(stat -c '%a' "$path"))
+  elif [ -f "$path" ]; then typ=0; size=$(wc -c <"$path"); size=${size// /}; mode=$(printf '%o' 0$(stat -c '%a' "$path"))
+  else return 0; fi
+  mtime=$(stat -c '%Y' "$path")
+  # header 512 (temp file; never capture NUL bytes in $(...))
+  local tmp; tmp=$(mktemp)
+  {
+    printf '%s' "$name"; dd if=/dev/zero bs=1 count=$((100-${#name})) status=none
+    ustar_oct $((8#$mode)) 8
+    ustar_oct 0 8
+    ustar_oct 0 8
+    ustar_oct "$size" 12
+    ustar_oct "$mtime" 12
+    printf '        '  # checksum placeholder (8 spaces)
+    printf '%s' "$typ"
+    printf '%s' "$link"; dd if=/dev/zero bs=1 count=$((100-${#link})) status=none
+    printf 'ustar\0' ; printf '00'
+    dd if=/dev/zero bs=1 count=32 status=none  # uname
+    dd if=/dev/zero bs=1 count=32 status=none  # gname
+    dd if=/dev/zero bs=1 count=8 status=none   # devmaj
+    dd if=/dev/zero bs=1 count=8 status=none   # devmin
+    printf '%s' "$prefix"; dd if=/dev/zero bs=1 count=$((155-${#prefix})) status=none
+    dd if=/dev/zero bs=1 count=12 status=none  # pad to 512
+  } >"$tmp" 2>/dev/null
+  # force exact 512
+  dd if="$tmp" of="$tmp.512" bs=512 count=1 conv=sync status=none 2>/dev/null
+  chk=0
+  while IFS= read -r -d '' -n 1 s || [ -n "$s" ]; do
+    :
+  done < /dev/null
+  chk=$(od -An -v -tu1 "$tmp.512" | awk '{for(i=1;i<=NF;i++) s+=$i} END{print s+0}')
+  # checksum field is already spaces (32*8=256 already in sum). Write 6 octal + NUL + space at offset 148
+  {
+    dd if="$tmp.512" bs=1 count=148 status=none
+    printf '%06o\0 ' "$chk"
+    dd if="$tmp.512" bs=1 skip=156 status=none
+  }
+  if [ "$typ" = 0 ] && [ "$size" -gt 0 ]; then
+    cat "$path"
+    local pad=$(( (512 - (size % 512)) % 512 ))
+    [ "$pad" -gt 0 ] && dd if=/dev/zero bs=1 count="$pad" status=none
+  fi
+  rm -f "$tmp" "$tmp.512"
+}
+
+ustar_unpack() { # ROOT  (ustar on stdin)
+  local root=$1 hdr name prefix typ mode size link pad dest
+  mkdir -p "$root"
+  while true; do
+    hdr=$(mktemp)
+    dd of="$hdr" bs=512 count=1 status=none 2>/dev/null || { rm -f "$hdr"; break; }
+    # empty block ends the archive
+    if ! od -An -tx1 "$hdr" | grep -q '[1-9a-f]'; then rm -f "$hdr"; break; fi
+    name=$(dd if="$hdr" bs=1 count=100 status=none | tr -d '\0')
+    prefix=$(dd if="$hdr" bs=1 skip=345 count=155 status=none | tr -d '\0')
+    typ=$(dd if="$hdr" bs=1 skip=156 count=1 status=none)
+    mode=$(dd if="$hdr" bs=1 skip=100 count=7 status=none | tr -d ' \0')
+    size=$(dd if="$hdr" bs=1 skip=124 count=11 status=none | tr -d ' \0')
+    link=$(dd if="$hdr" bs=1 skip=157 count=100 status=none | tr -d '\0')
+    [ -n "$prefix" ] && name="$prefix/$name"
+    size=$((8#$size)); mode=${mode:-644}
+    dest="$root/$name"
+    case "$typ" in
+      5) mkdir -p "$dest"; chmod "$mode" "$dest" 2>/dev/null || true;;
+      2) mkdir -p "$(dirname "$dest")"; ln -sfn "$link" "$dest";;
+      0|"") mkdir -p "$(dirname "$dest")"
+            if [ "$size" -gt 0 ]; then dd of="$dest" bs=1 count="$size" status=none 2>/dev/null
+            else : >"$dest"; fi
+            chmod "$mode" "$dest" 2>/dev/null || true
+            pad=$(( (512 - (size % 512)) % 512 ))
+            [ "$pad" -gt 0 ] && dd of=/dev/null bs=1 count="$pad" status=none;;
+      *) pad=$(( (512 - (size % 512)) % 512 )); [ "$size" -gt 0 ] && dd of=/dev/null bs=1 count="$size" status=none
+         [ "$pad" -gt 0 ] && dd of=/dev/null bs=1 count="$pad" status=none;;
+    esac
+    rm -f "$hdr"
+  done
+}
+
+tgz_pack() { # SRC_DIR OUT.tgz
+  local src=$1 out=$2
+  if have_tar; then
+    tar -C "$src" --owner=0 --group=0 --numeric-owner -czf "$out" . || return 1
+  else
+    ustar_pack "$src" | gzip_store >"$out" || return 1
+  fi
+  chmod 600 "$out"
+}
+
+tgz_unpack() { # TGZ DEST_DIR
+  local tgz=$1 dest=$2
+  mkdir -p "$dest"
+  if have_tar; then
+    tar -C "$dest" -xzf "$tgz" || return 1
+  elif have_gzip && command -v tar >/dev/null 2>&1 && tar --version >/dev/null 2>&1; then
+    gzip -dc "$tgz" | tar -C "$dest" -xf - || return 1
+  elif have_gzip; then
+    gzip -dc "$tgz" | ustar_unpack "$dest" || return 1
+  else
+    gzip_store_dec "$tgz" | ustar_unpack "$dest" || return 1
+  fi
+}
+
+tgz_list() { # TGZ -> paths, never file contents
+  local tgz=$1
+  if have_tar; then tar -tzf "$tgz"; else
+    local d; d=$(mktemp -d) || return 1
+    tgz_unpack "$tgz" "$d" >/dev/null
+    (cd "$d" && find . -print | sed 's|^\./||')
+    rm -rf "$d"
+  fi
+}
+
+# ---- HTTP (bash /dev/tcp; curl if present). Writes body to $1, prints status.
+http_save() { # OUT METHOD URL [BODY]
+  local out=$1 method=$2 url=$3 body=${4:-} host path port scheme
+  case "$url" in
+    http://*) scheme=http; url=${url#http://};;
+    https://*) return 1;;  # no TLS in /dev/tcp helper
+    *) return 1;;
+  esac
+  host=${url%%/*}; path=/${url#*/}; [ "$host" = "${url}" ] && path=/
+  port=80
+  case "$host" in *:[0-9]*) port=${host##*:}; host=${host%:$port};; esac
+  if command -v curl >/dev/null 2>&1; then
+    if [ -n "$body" ]; then
+      curl -sS -o "$out" -w '%{http_code}' -X "$method" -H 'Content-Type: application/json' --data "$body" "http://$host:$port$path"
+    else
+      curl -sS -o "$out" -w '%{http_code}' -X "$method" "http://$host:$port$path"
+    fi
+    return 0
+  fi
+  exec 9<>"/dev/tcp/$host/$port" || return 1
+  if [ -n "$body" ]; then
+    printf '%s %s HTTP/1.0\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+      "$method" "$path" "$host" "${#body}" "$body" >&9
+  else
+    printf '%s %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n' "$method" "$path" "$host" >&9
+  fi
+  local code=000
+  awk -v out="$out" 'BEGIN{b=0} NR==1{if($2!="") code=$2} $0=="\r" || $0==""{b=1; next} b{print > out} END{print code+0}' <&9
+  exec 9<&- 9>&-
+}
+
+# Strip CR from a status code (curl has no trailing newline; awk does).
+_http_code() { printf '%s' "$1" | tr -d '\r\n'; }
+
+honcho_base() {
+  local u="" f
+  f="$(pdir "${R[id]:-}")/honcho.json"
+  if [ -f "$f" ]; then
+    u=$(awk -F'"' '/"baseUrl"/{print $4; exit}' "$f")
+  fi
+  printf '%s' "${u:-${H[honcho.base_url]:-http://127.0.0.1:8000}}"
+}
+honcho_ws_name() {
+  local f="$(pdir "${R[id]:-}")/honcho.json" w=""
+  [ -f "$f" ] && w=$(awk -F'"' '/"workspace"/{print $4; exit}' "$f")
+  printf '%s' "${w:-${R[id]}}"
+}
+
+# Extract string field "key" from a compact JSON object (first match).
+json_str() { # FILE KEY
+  awk -v k="$2" 'BEGIN{q="\""k"\""} {
+    s=$0; n=index(s, q); if(!n) next;
+    s=substr(s,n+length(q)); n=index(s,":"); s=substr(s,n+1);
+    sub(/^[[:space:]]*/,"",s);
+    if(s ~ /^"/){ s=substr(s,2); out=""; esc=0;
+      for(i=1;i<=length(s);i++){ c=substr(s,i,1);
+        if(esc){ out=out c; esc=0; continue }
+        if(c=="\\"){ esc=1; out=out c; continue }
+        if(c=="\""){ print out; exit }
+        out=out c }
+    } else { sub(/[,}\]].*/,"",s); gsub(/[[:space:]]/,"",s); print s; exit }
+  }' "$1"
+}
+
+# Split a JSON file whose top-level has "items":[ obj, obj... ] into $2/000.json ...
+json_items_split() { # FILE DESTDIR
+  local src=$1 dest=$2
+  mkdir -p "$dest"
+  awk -v dest="$dest" '
+    function emit(    f){ if(buf=="") return; n++; f=sprintf("%s/%04d.json", dest, n); print buf > f; close(f); buf="" }
+    BEGIN{ initems=0; depth=0; inarr=0; instr=0; esc=0; buf=""; n=0 }
+    {
+      line=$0
+      # find "items" array start once
+      for(i=1;i<=length(line);i++){
+        c=substr(line,i,1)
+        if(!initems){
+          acc=acc c
+          if(acc ~ /"items"[[:space:]]*:[[:space:]]*\[/){ initems=1; inarr=1; acc=""; continue }
+          if(length(acc)>20) acc=substr(acc,length(acc)-20)
+          continue
+        }
+        if(instr){
+          buf=buf c
+          if(esc){ esc=0; continue }
+          if(c=="\\"){ esc=1; continue }
+          if(c=="\""){ instr=0 }
+          continue
+        }
+        if(c=="\""){ instr=1; buf=buf c; continue }
+        if(c=="{"){ depth++; buf=buf c; continue }
+        if(c=="}"){ depth--; buf=buf c; if(depth==0) emit(); continue }
+        if(c=="]" && depth==0){ exit }
+        if(depth>0) buf=buf c
+      }
+    }
+  ' "$src"
+  ls "$dest"/*.json >/dev/null 2>&1
+}
+
+honcho_ok() {
+  local base=$1 out code
+  out=$(mktemp)
+  code=$(http_save "$out" GET "$base/health" 2>/dev/null) || { rm -f "$out"; return 1; }
+  rm -f "$out"
+  [ "$code" = 200 ]
+}
+
+# Export only this bot's workspace via Honcho v3 API into DEST/honcho/.
+honcho_export() { # DEST  (uses R)
+  local dest=$1/honcho base ws out code page
+  mkdir -p "$dest"
+  base=$(honcho_base); ws=$(honcho_ws_name)
+  printf 'approach=api-v3-workspace\nbase=%s\nworkspace=%s\n' "$base" "$ws" >"$dest/META"
+  if ! honcho_ok "$base"; then
+    printf 'status=unavailable\n' >>"$dest/META"
+    info "  honcho: API not reachable at $base (workspace $ws not exported)"
+    return 0
+  fi
+  out=$(mktemp)
+  code=$(http_save "$out" POST "$base/v3/workspaces/list" '{"size":100}') || true
+  if [ "$code" != 200 ]; then
+    printf 'status=list-failed code=%s\n' "$code" >>"$dest/META"
+    rm -f "$out"
+    warn "  honcho: workspace list failed (HTTP ${code:-000}); skipped (shared DB was not dumped)"
+    return 0
+  fi
+  # Keep only this workspace's object; do not copy the full list (other bots).
+  mkdir -p "$dest/list"
+  json_items_split "$out" "$dest/list" || true
+  local f found=0
+  for f in "$dest"/list/*.json; do
+    [ -f "$f" ] || continue
+    if [ "$(json_str "$f" id)" = "$ws" ]; then
+      cp "$f" "$dest/workspace.json"; found=1; break
+    fi
+  done
+  rm -rf "$dest/list" "$out"
+  if [ $found -eq 0 ]; then
+    printf 'status=no-workspace\n' >>"$dest/META"
+    info "  honcho: no workspace named $ws (nothing to export; shared DB left untouched)"
+    return 0
+  fi
+  printf 'status=exported\n' >>"$dest/META"
+  honcho_export_collection "$base" "$ws" "peers" "$dest/peers"
+  honcho_export_collection "$base" "$ws" "sessions" "$dest/sessions"
+  # messages per session
+  mkdir -p "$dest/messages"
+  local sf sid
+  for sf in "$dest"/sessions/*.json; do
+    [ -f "$sf" ] || continue
+    sid=$(json_str "$sf" id); [ -n "$sid" ] || continue
+    honcho_export_paged "$base" "POST" "/v3/workspaces/$ws/sessions/$sid/messages/list" "$dest/messages/$sid"
+  done
+  honcho_export_paged "$base" "POST" "/v3/workspaces/$ws/conclusions/list" "$dest/conclusions" || true
+  info "  honcho: exported workspace $ws via API (shared Postgres, this workspace only)"
+}
+
+honcho_export_collection() { # BASE WS KIND DESTDIR
+  honcho_export_paged "$1" "POST" "/v3/workspaces/$2/$3/list" "$4"
+}
+
+honcho_export_paged() { # BASE METHOD PATH DESTDIR
+  local base=$1 method=$2 path=$3 dest=$4 out code page=1 n=0
+  mkdir -p "$dest"
+  while [ "$page" -le 100 ]; do
+    out=$(mktemp)
+    code=$(http_save "$out" "$method" "$base$path" "{\"page\":$page,\"size\":50}") || true
+    if [ "$code" != 200 ]; then rm -f "$out"; return 0; fi
+    local tmp; tmp=$(mktemp -d)
+    json_items_split "$out" "$tmp" || { rm -rf "$tmp" "$out"; break; }
+    local f c=0
+    for f in "$tmp"/*.json; do
+      [ -f "$f" ] || continue
+      n=$((n+1)); c=$((c+1))
+      mv "$f" "$dest/$(printf '%04d' "$n").json"
+    done
+    rm -rf "$tmp"
+    # pages field
+    local pages; pages=$(json_str "$out" pages); rm -f "$out"
+    [ -n "$pages" ] && [ "$page" -ge "$pages" ] && break
+    [ "$c" -eq 0 ] && break
+    page=$((page+1))
+  done
+  return 0
+}
+
+honcho_import() { # SRC_HONCHO_DIR  [WS_NAME]
+  local src=$1 ws=${2:-$(honcho_ws_name)} base out code f
+  [ -d "$src" ] || return 0
+  [ -f "$src/workspace.json" ] || { info "  honcho: no workspace in archive (nothing to restore)"; return 0; }
+  base=$(honcho_base)
+  if ! honcho_ok "$base"; then
+    warn "  honcho: API not reachable at $base; workspace data is in the archive but was not restored"
+    return 0
+  fi
+  out=$(mktemp)
+  code=$(http_save "$out" POST "$base/v3/workspaces" "{\"id\":$(jstr "$ws")}") || true
+  rm -f "$out"
+  case "$code" in 200|201) ;; *) warn "  honcho: could not create workspace $ws (HTTP ${code:-000})"; return 0;; esac
+  # peers
+  for f in "$src"/peers/*.json; do
+    [ -f "$f" ] || continue
+    local pid; pid=$(json_str "$f" id); [ -n "$pid" ] || continue
+    out=$(mktemp)
+    http_save "$out" POST "$base/v3/workspaces/$ws/peers" "{\"id\":$(jstr "$pid")}" >/dev/null || true
+    rm -f "$out"
+  done
+  # sessions then messages (batch of up to 100)
+  local sf sid
+  for sf in "$src"/sessions/*.json; do
+    [ -f "$sf" ] || continue
+    sid=$(json_str "$sf" id); [ -n "$sid" ] || continue
+    out=$(mktemp)
+    http_save "$out" POST "$base/v3/workspaces/$ws/sessions" "{\"id\":$(jstr "$sid")}" >/dev/null || true
+    rm -f "$out"
+    honcho_import_messages "$base" "$ws" "$sid" "$src/messages/$sid"
+  done
+  info "  honcho: restored workspace $ws via API"
+}
+
+honcho_import_messages() { # BASE WS SID DIR
+  local base=$1 ws=$2 sid=$3 dir=$4 f content peer batch n=0 body
+  [ -d "$dir" ] || return 0
+  body=""; n=0
+  for f in "$dir"/*.json; do
+    [ -f "$f" ] || continue
+    peer=$(json_str "$f" peer_id); content=$(json_str "$f" content)
+    [ -n "$peer" ] || continue
+    n=$((n+1))
+    body="${body:+$body,}{\"peer_id\":$(jstr "$peer"),\"content\":$(jstr "$content")}"
+    if [ "$n" -ge 100 ]; then
+      local out; out=$(mktemp)
+      http_save "$out" POST "$base/v3/workspaces/$ws/sessions/$sid/messages" "{\"messages\":[$body]}" >/dev/null || true
+      rm -f "$out"; body=""; n=0
+    fi
+  done
+  if [ "$n" -gt 0 ]; then
+    local out; out=$(mktemp)
+    http_save "$out" POST "$base/v3/workspaces/$ws/sessions/$sid/messages" "{\"messages\":[$body]}" >/dev/null || true
+    rm -f "$out"
+  fi
+}
+
+honcho_delete_ws() { # uses R; only the bot's own workspace name
+  local base ws out code
+  base=$(honcho_base); ws=$(honcho_ws_name)
+  [ -n "$ws" ] && [ "$ws" = "${R[id]}" -o "$ws" = "$(honcho_ws_name)" ] || return 0
+  if ! honcho_ok "$base"; then warn "  honcho: API not reachable, workspace $ws not deleted"; return 0; fi
+  # Only delete the workspace named for this bot (never another bot's data on the shared service).
+  expected=$(honcho_ws_name)
+  if [ "$ws" != "$expected" ] && [ "$ws" != "${R[id]}" ]; then
+    warn "  honcho: workspace $ws does not match this bot; left in place"; return 0
+  fi
+  out=$(mktemp)
+  code=$(http_save "$out" DELETE "$base/v3/workspaces/$ws") || true
+  rm -f "$out"
+  case "$code" in 200|202|204) info "  honcho: delete requested for workspace $ws";;
+    *) warn "  honcho: delete workspace $ws returned HTTP ${code:-000}";; esac
+}
+
+# ---- inventory of bot-related paths (existing ones only): TAG<TAB>SRC
+bak_launchers() { # uses R; print launcher paths that reference this profile id
+  local id=${R[id]} n a f
+  n=$(disp); a=$(alias_name "$n")
+  for f in "$BIN/$a" "$BIN/$id" "$BIN/${a}-desktop" "$BIN/${id}-desktop" "$BIN/${a}-mood" "$BIN/${id}-mood" "$BIN/${a}-ghostty" "$BIN/${id}-ghostty"; do
+    [ -e "$f" ] || continue
+    if grep -qse "-p $id" -e "profile $id" -e "/$id" -e " $id " "$f" 2>/dev/null || grep -qse -- "$id" "$f" 2>/dev/null; then
+      # only wrappers / short launchers, never the shared bot-cli tools
+      case "${f##*/}" in bot|bot-desktop|bot-access|bot-sandbox-exec|bot-matrix|bot-matrix-*|bot-matrix-avatar) continue;; esac
+      printf '%s\n' "$f"
+    fi
+  done
+}
+
+bak_inventory() { # uses R -> tag<TAB>src lines
+  local id=${R[id]} it
+  [ -f "$(regfile "$id")" ] && printf 'registry\t%s\n' "$(regfile "$id")"
+  [ -d "$(pdir "$id")" ] && printf 'profile\t%s\n' "$(pdir "$id")"
+  [ -d "$(sbdir "$id")" ] && printf 'sandbox\t%s\n' "$(sbdir "$id")"
+  [ -e "$HOME/.config/$id-desktop" ] && printf 'desktop-config\t%s\n' "$HOME/.config/$id-desktop"
+  [ -e "$HOME/.local/share/$id-desktop" ] && printf 'desktop-share\t%s\n' "$HOME/.local/share/$id-desktop"
+  [ -e "$HOME/.local/state/$id-desktop" ] && printf 'desktop-state\t%s\n' "$HOME/.local/state/$id-desktop"
+  [ -e "$HOME/.local/state/bot-access/$id.json" ] && printf 'access\t%s\n' "$HOME/.local/state/bot-access/$id.json"
+  local pd
+  for pd in $(printf '%s\n' "${R[ui.character]:-$id}" $(printf '%s' "${R[ui.picture_aliases]:-}" | tr ',' ' ') | awk 'NF&&!s[$0]++'); do
+    [ -d "${H[pictures]}/$pd" ] && printf 'pictures\t%s\n' "${H[pictures]}/$pd"
+  done
+  while IFS= read -r it; do [ -n "$it" ] && printf 'launcher\t%s\n' "$it"; done < <(bak_launchers)
+  local lf="${H[matrix.lounge_config]:-$HOME/.config/bot-lounge/lounge.json}"; lf="${lf/#\~/$HOME}"
+  [ -f "$lf" ] && grep -q "$id" "$lf" 2>/dev/null && printf 'lounge\t%s\n' "$lf"
+  local sc="$HOME/.config/llm-panel/services.conf"
+  [ -f "$sc" ] && grep -q "$id" "$sc" 2>/dev/null && printf 'llm-panel\t%s\n' "$sc"
+}
+
+# Copy inventory into a staging tree; write MANIFEST.toml and FILES.tsv. Never prints file contents.
+bak_stage() { # STAGING  (uses R)
+  local st=$1 id=${R[id]} tag src dest rel mode sha typ
+  mkdir -p "$st"
+  chmod 700 "$st"
+  bak_inventory | while IFS=$'\t' read -r tag src; do
+    case "$tag" in
+      registry) dest="$st/registry.toml"; cp -a "$src" "$dest";;
+      profile) dest="$st/profile"; mkdir -p "$dest"; cp -a "$src"/. "$dest"/
+               # ensure .env stays mode 600 if present
+               [ -f "$dest/.env" ] && chmod 600 "$dest/.env";;
+      sandbox) dest="$st/sandbox"; mkdir -p "$dest"; cp -a "$src"/. "$dest"/
+               # home/workspace is an absolute symlink to the live sandbox; store a relative link
+               if [ -L "$dest/home/workspace" ] || [ -d "$dest/workspace" ]; then
+                 mkdir -p "$dest/home"
+                 ln -sfn ../workspace "$dest/home/workspace"
+               fi;;
+      pictures) dest="$st/pictures/${src##*/}"; mkdir -p "$dest"; cp -a "$src"/. "$dest"/;;
+      desktop-config) dest="$st/desktop/config"; mkdir -p "$(dirname "$dest")"; cp -a "$src" "$dest";;
+      desktop-share) dest="$st/desktop/share"; mkdir -p "$dest"; cp -a "$src"/. "$dest"/ 2>/dev/null || cp -a "$src" "$dest";;
+      desktop-state) dest="$st/desktop/state"; mkdir -p "$dest"; cp -a "$src"/. "$dest"/ 2>/dev/null || cp -a "$src" "$dest";;
+      access) dest="$st/access.json"; cp -a "$src" "$dest";;
+      launcher) dest="$st/launchers/${src##*/}"; mkdir -p "$st/launchers"; cp -a "$src" "$dest";;
+      lounge) # extract only lines / a copy of matching id snippets, not the whole lounge (other bots)
+        mkdir -p "$st/extras"
+        awk -v id="$id" 'BEGIN{IGNORECASE=0} index($0,id){print}' "$src" >"$st/extras/lounge-lines.txt"
+        printf '%s\n' "$src" >"$st/extras/lounge.source";;
+      llm-panel)
+        mkdir -p "$st/extras"
+        awk -v id="$id" 'index($0,id){print}' "$src" >"$st/extras/llm-panel.lines"
+        printf '%s\n' "$src" >"$st/extras/llm-panel.source";;
+    esac
+  done
+  # herdr snapshot if the server is already up (never start or stop it)
+  if command -v "${H[cmd.herdr]}" >/dev/null 2>&1; then
+    mkdir -p "$st/extras"
+    herdr_q tab list 2>/dev/null && [ -n "${HJ:-}" ] && printf '%s\n' "$HJ" | awk -v id="$id" -v n="$(disp)" 'index($0,id)||index($0,n){print}' >"$st/extras/herdr-tabs.json" || true
+  fi
+  # niri: only rules that name this id (generic hermes.* rules are not per-bot and are left alone)
+  local nk="$HOME/.config/niri/config.kdl"
+  if [ -f "$nk" ] && grep -q "$id" "$nk"; then
+    mkdir -p "$st/extras"
+    awk -v id="$id" 'index($0,id){print}' "$nk" >"$st/extras/niri-rules.kdl"
+  fi
+  honcho_export "$st"
+  # FILES.tsv (paths only + hashes; .env hashed, never shown)
+  : >"$st/FILES.tsv"
+  (cd "$st" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort) | while IFS= read -r rel; do
+    [ "$rel" = FILES.tsv ] && continue
+    [ "$rel" = MANIFEST.toml ] && continue
+    typ=$(file_type "$st/$rel"); mode=$(file_mode "$st/$rel")
+    if [ "$typ" = link ]; then sha=; elif [ -f "$st/$rel" ]; then sha=$(sha256_file "$st/$rel"); else sha=; fi
+    # mode 600 for any .env
+    case "$rel" in *.env|*/.env) chmod 600 "$st/$rel"; mode=600;; esac
+    printf '%s\t%s\t%s\t%s\n' "$rel" "$mode" "$typ" "${sha:-}" >>"$st/FILES.tsv"
+  done
+  {
+    printf 'format = "%s"\n' "$BAK_FORMAT"
+    printf 'schema = %s\n' "$BAK_SCHEMA"
+    printf 'version = "%s"\n' "$BOT_VERSION"
+    printf 'bot_id = %s\n' "$(tq "$id")"
+    printf 'bot_name = %s\n' "$(tq "$(disp)")"
+    printf 'host = %s\n' "$(tq "${H[host]}")"
+    printf 'created_at = %s\n' "$(tq "$(date -u +%FT%TZ)")"
+    printf 'legacy = %s\n' "$(is_legacy && echo true || echo false)"
+    printf 'honcho_approach = "api-v3-workspace"\n'
+    printf 'honcho_workspace = %s\n' "$(tq "$(honcho_ws_name)")"
+    printf 'files = %s\n' "$(grep -c . "$st/FILES.tsv" 2>/dev/null || echo 0)"
+  } >"$st/MANIFEST.toml"
+}
+
+bak_verify_stage() { # STAGING -> 0 if FILES.tsv checksums match
+  local st=$1 rel mode typ sha got bad=0
+  [ -f "$st/MANIFEST.toml" ] && [ -f "$st/FILES.tsv" ] || { warn "backup: missing MANIFEST.toml or FILES.tsv"; return 1; }
+  grep -q "format = \"$BAK_FORMAT\"" "$st/MANIFEST.toml" || { warn "backup: not a $BAK_FORMAT archive"; return 1; }
+  while IFS=$'\t' read -r rel mode typ sha; do
+    [ -n "$rel" ] || continue
+    if [ "$typ" = link ]; then
+      [ -L "$st/$rel" ] || { warn "backup: missing symlink $rel"; bad=1; }
+      continue
+    fi
+    [ -e "$st/$rel" ] || { warn "backup: missing $rel"; bad=1; continue; }
+    [ -z "$sha" ] && continue
+    got=$(sha256_file "$st/$rel")
+    [ "$got" = "$sha" ] || { warn "backup: checksum mismatch: $rel"; bad=1; }
+  done <"$st/FILES.tsv"
+  [ $bad -eq 0 ]
+}
+
+bak_default_path() { # uses R
+  local a; a=$(alias_name "$(disp)"); [ -n "$a" ] || a=${R[id]}
+  printf '%s/%s-%s-%s.tgz' "$(bak_dir)" "${R[id]}" "$a" "$TS"
+}
+
+cmd_backup() {
+  local q="" out=""
+  while [ $# -gt 0 ]; do case "$1" in
+    -o|--out) out=$2; shift;;
+    -*) die "usage: bot backup BOT [-o PATH.tgz]";;
+    *) q=$1;;
+  esac; shift; done
+  need_id_arg "$q"; must_rec "$q"
+  # backup of a legacy bot is read-only and allowed (no --force-legacy needed)
+  out=${out:-$(bak_default_path)}
+  case "$out" in *.tgz|*.tar.gz) ;; *) out="$out.tgz";; esac
+  if [ "$DRY" = 1 ]; then
+    info "[dry-run] would backup $(disp) (${R[id]}) to $out"
+    bak_inventory | awk -F'\t' '{print "  "$1": "$2}'
+    return 0
+  fi
+  mkdir -p "$(dirname "$out")" "$(bak_dir)"
+  chmod 700 "$(bak_dir)" 2>/dev/null || true
+  local st; st=$(mktemp -d) || die "mktemp failed"
+  bak_stage "$st"
+  bak_verify_stage "$st" || { rm -rf "$st"; die "backup staging checksum failed"; }
+  tgz_pack "$st" "$out" || { rm -rf "$st"; die "failed to write $out"; }
+  # verify the tarball itself
+  local chk; chk=$(mktemp -d)
+  tgz_unpack "$out" "$chk" || { rm -rf "$st" "$chk"; die "wrote $out but could not re-read it"; }
+  bak_verify_stage "$chk" || { rm -rf "$st" "$chk"; die "archive checksum verification failed: $out"; }
+  rm -rf "$st" "$chk"
+  chmod 600 "$out"
+  info "backed up $(disp) (${R[id]}) -> $out"
+  info "archive contains (paths only):"
+  tgz_list "$out" | sed 's|^./||' | awk 'NF && $0!="." {print "  " $0}'
+}
+
+# Apply a verified staging tree onto the host. ID/name may have been rewritten in the tree.
+bak_apply() { # STAGING  (uses R, which must already be saved)
+  local st=$1 id=${R[id]} rel
+  # registry is already written by caller when needed
+  if [ -d "$st/profile" ]; then
+    mkdir -p "$(pdir "$id")"
+    chmod 700 "$(pdir "$id")" 2>/dev/null || true
+    cp -a "$st/profile"/. "$(pdir "$id")"/
+    [ -f "$(pdir "$id")/.env" ] && chmod 600 "$(pdir "$id")/.env"
+  fi
+  if [ -d "$st/sandbox" ]; then
+    mkdir -p "$(sbdir "$id")"; chmod 700 "$(sbdir "$id")" 2>/dev/null || true
+    cp -a "$st/sandbox"/. "$(sbdir "$id")"/
+    mkdir -p "$(sbdir "$id")/home" "$(sbdir "$id")/workspace"
+    ln -sfn "$(sbdir "$id")/workspace" "$(sbdir "$id")/home/workspace"
+  fi
+  if [ -d "$st/pictures" ]; then
+    local d
+    for d in "$st/pictures"/*; do
+      [ -d "$d" ] || continue
+      mkdir -p "${H[pictures]}/${d##*/}"
+      cp -a "$d"/. "${H[pictures]}/${d##*/}"/
+    done
+  fi
+  if [ -e "$st/desktop/config" ]; then
+    mkdir -p "$(dirname "$HOME/.config/$id-desktop")"
+    cp -a "$st/desktop/config" "$HOME/.config/$id-desktop"
+  fi
+  if [ -e "$st/desktop/share" ]; then
+    mkdir -p "$HOME/.local/share/$id-desktop"
+    cp -a "$st/desktop/share"/. "$HOME/.local/share/$id-desktop"/ 2>/dev/null || cp -a "$st/desktop/share" "$HOME/.local/share/$id-desktop"
+  fi
+  if [ -e "$st/desktop/state" ]; then
+    mkdir -p "$HOME/.local/state/$id-desktop"
+    cp -a "$st/desktop/state"/. "$HOME/.local/state/$id-desktop"/ 2>/dev/null || cp -a "$st/desktop/state" "$HOME/.local/state/$id-desktop"
+  fi
+  if [ -f "$st/access.json" ]; then
+    mkdir -p "$HOME/.local/state/bot-access"
+    cp -a "$st/access.json" "$HOME/.local/state/bot-access/$id.json"
+  fi
+  if [ -d "$st/launchers" ]; then
+    local f
+    for f in "$st/launchers"/*; do
+      [ -e "$f" ] || continue
+      cp -a "$f" "$BIN/${f##*/}"
+      chmod +x "$BIN/${f##*/}" 2>/dev/null || true
+    done
+  fi
+  # extras: append missing llm-panel lines; do not rewrite niri/lounge wholesale
+  if [ -f "$st/extras/llm-panel.lines" ] && [ -f "$HOME/.config/llm-panel/services.conf" ]; then
+    local line
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      grep -qxF "$line" "$HOME/.config/llm-panel/services.conf" 2>/dev/null || printf '%s\n' "$line" >>"$HOME/.config/llm-panel/services.conf"
+    done <"$st/extras/llm-panel.lines"
+  fi
+  honcho_import "$st/honcho" "$(honcho_ws_name)"
+  bot_label 2>/dev/null || true
+  refresh_bars
+}
+
+# Rewrite staged registry + text files when restoring under a new id/name.
+bak_retarget() { # STAGING OLD_ID NEW_ID NEW_NAME
+  local st=$1 old=$2 new=$3 name=$4
+  # registry.toml
+  if [ -f "$st/registry.toml" ]; then
+    awk -v id="$new" -v name="$name" '
+      /^id = /{print "id = \"" id "\""; next}
+      /^name = /{print "name = \"" name "\""; next}
+      {print}
+    ' "$st/registry.toml" >"$st/registry.toml.new" && mv "$st/registry.toml.new" "$st/registry.toml"
+  fi
+  # rewrite id in text-ish files (not binary, not .env contents displayed; we still rewrite paths in .env keys carefully: only the id token)
+  local f
+  find "$st" -type f ! -name FILES.tsv ! -name 'MANIFEST.toml' | while IFS= read -r f; do
+    case "$f" in *.png|*.jpg|*.jpeg|*.gif|*.webp|*.ogg|*.wav|*.mp3|*.onnx|*.bin|*.sqlite|*.db) continue;; esac
+    grep -q -- "$old" "$f" 2>/dev/null || continue
+    # skip .env: leave secrets as-is; path-like values may still mention the id — rewrite the id token only
+    awk -v old="$old" -v new="$new" '
+      BEGIN{olen=length(old)}
+      { n=0; s=$0; out=""
+        while((i=index(s,old))>0){ out=out substr(s,1,i-1) new; s=substr(s,i+olen); n++ }
+        print out s
+      }
+    ' "$f" >"$f.new" && mv "$f.new" "$f"
+  done
+}
+
 cmd_restore() {
-  guard_mut; local a=${1:-}; [ -f "$a/MANIFEST.tsv" ] || die "usage: bot restore ARCHIVE_DIR (from bot delete)"
-  local i p; while IFS=$'\t' read -r i p; do [ -e "$p" ] && die "refusing: $p exists"; done <"$a/MANIFEST.tsv"
-  while IFS=$'\t' read -r i p; do [ "$DRY" = 1 ] && { info "[dry-run] $a/$i.${p##*/} -> $p"; continue; }
-    mkdir -p "$(dirname "$p")"; mv "$a/$i.${p##*/}" "$p" && info "restored $p"; done <"$a/MANIFEST.tsv"
-  [ "$DRY" = 1 ] || { mv "$a" "$a.restored-$TS"; refresh_bars; }
+  guard_mut
+  local arch="" as="" force=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --as) as=$2; shift;;
+    --force) force=1;;
+    -*) die "usage: bot restore ARCHIVE [--as NEWNAME] [--force]   (or an older delete archive directory)";;
+    *) arch=$1;;
+  esac; shift; done
+  [ -n "$arch" ] || die "usage: bot restore ARCHIVE [--as NEWNAME] [--force]"
+  # Older bot delete archives (directory with MANIFEST.tsv)
+  if [ -d "$arch" ] && [ -f "$arch/MANIFEST.tsv" ] && [ ! -f "$arch/MANIFEST.toml" ]; then
+    local i p; while IFS=$'\t' read -r i p; do [ -e "$p" ] && die "refusing: $p exists"; done <"$arch/MANIFEST.tsv"
+    while IFS=$'\t' read -r i p; do [ "$DRY" = 1 ] && { info "[dry-run] $arch/$i.${p##*/} -> $p"; continue; }
+      mkdir -p "$(dirname "$p")"; mv "$arch/$i.${p##*/}" "$p" && info "restored $p"; done <"$arch/MANIFEST.tsv"
+    [ "$DRY" = 1 ] || { mv "$arch" "$arch.restored-$TS"; refresh_bars; }
+    return 0
+  fi
+  [ -f "$arch" ] || die "backup archive not found: $arch"
+  local st; st=$(mktemp -d) || die "mktemp failed"
+  tgz_unpack "$arch" "$st" || { rm -rf "$st"; die "could not unpack $arch"; }
+  # allow a top-level wrapper dir
+  if [ ! -f "$st/MANIFEST.toml" ]; then
+    local sub; sub=$(find "$st" -mindepth 1 -maxdepth 1 -type d | head -1)
+    [ -n "$sub" ] && [ -f "$sub/MANIFEST.toml" ] && st=$sub
+  fi
+  bak_verify_stage "$st" || { rm -rf "$st"; die "archive checksum verification failed"; }
+  declare -A M=(); local k v; while IFS=$'\t' read -r k v; do M[$k]=$v; done < <(toml_flat "$st/MANIFEST.toml")
+  [ "${M[format]:-}" = "$BAK_FORMAT" ] || { rm -rf "$st"; die "not a $BAK_FORMAT archive"; }
+  local old name new
+  old=${M[bot_id]:-}; name=${M[bot_name]:-}; new=$old
+  [ -n "$old" ] || { rm -rf "$st"; die "archive missing bot_id"; }
+  if [ -n "$as" ]; then
+    name=$as
+    new=$(new_id) || { rm -rf "$st"; die "could not allocate a new id"; }
+    bak_retarget "$st" "$old" "$new" "$name"
+  fi
+  if [ -f "$(regfile "$new")" ] || [ -d "$(pdir "$new")" ]; then
+    if [ $force -eq 0 ]; then
+      rm -rf "$st"
+      die "id $new already exists; use --force to replace (a backup of the existing bot is taken first) or --as NEWNAME"
+    fi
+    info "id $new exists: backing it up first"
+    [ "$DRY" = 1 ] || cmd_backup "$new" >/dev/null
+    [ "$DRY" = 1 ] || bak_erase "$new" 0
+  fi
+  if [ "$DRY" = 1 ]; then
+    info "[dry-run] would restore ${name:-$new} ($new) from $arch"
+    rm -rf "$st"; return 0
+  fi
+  # register
+  if [ -f "$st/registry.toml" ]; then
+    mkdir -p "$REG"; chmod 700 "$CFG" "$REG" 2>/dev/null || true
+    cp "$st/registry.toml" "$(regfile "$new")"
+    chmod 600 "$(regfile "$new")"
+  fi
+  load_rec "$new" || { rm -rf "$st"; die "restored registry entry is unreadable"; }
+  BID=$new
+  # if --as, ensure name/id in memory match
+  R[id]=$new; R[name]=${name:-$new}
+  save_rec
+  bak_apply "$st"
+  rm -rf "$st"
+  txn_log restore "$new from $arch"
+  info "restored $(disp) ($new) from $arch"
+  info "re-created registry, launchers and menu feeds (waybar/llm-panel refresh). herdr tabs: bot herdr sync   (not started)"
+}
+
+# Remove live files for a bot. honcho_flag: 1 delete workspace, 0 leave it.
+bak_erase() { # ID HONCHO
+  local id=$1 hon=${2:-0} it
+  must_rec "$id" 2>/dev/null || load_rec "$id" || true
+  local pid
+  if pid=$(proc_uses_profile "$id"); then die "$(disp) is running (pid $pid). Close its tab/session first."; fi
+  command -v "${H[cmd.access]}" >/dev/null && "${H[cmd.access]}" "$id" sandbox >/dev/null 2>&1 || true
+  command -v "${H[cmd.desktop]}" >/dev/null && "${H[cmd.desktop]}" "$id" stop >/dev/null 2>&1 || true
+  [ "$hon" = 1 ] && honcho_delete_ws
+  # launchers first
+  local f
+  while IFS= read -r f; do [ -n "$f" ] && rm -f "$f"; done < <(bak_launchers)
+  # inventory (except lounge/llm-panel full files: drop only matching lines)
+  local tag src
+  while IFS=$'\t' read -r tag src; do
+    case "$tag" in
+      lounge)
+        if [ -f "$src" ]; then
+          local bk; bk=$(backup "$src")
+          awk -v id="$id" '!index($0,id)' "$src" >"$src.tmp" && mv "$src.tmp" "$src"
+        fi;;
+      llm-panel)
+        if [ -f "$src" ]; then
+          backup "$src" >/dev/null
+          awk -v id="$id" '!index($0,id)' "$src" >"$src.tmp" && mv "$src.tmp" "$src"
+        fi;;
+      *) rm -rf "$src";;
+    esac
+  done < <(bak_inventory)
+  refresh_bars
+}
+
+cmd_delete() {
+  guard_mut
+  local q="" do_backup=0 honcho_mode="" out=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --backup) do_backup=1;;
+    --backup-out|--out) out=$2; shift;;
+    --honcho-data) honcho_mode=1;;
+    --no-honcho-data) honcho_mode=0;;
+    --purge) do_backup=0;;  # hard delete, no new backup
+    -*) die "usage: bot delete BOT [--yes] [--backup] [--backup-out PATH] [--honcho-data|--no-honcho-data]";;
+    *) q=$1;;
+  esac; shift; done
+  need_id_arg "$q"; must_rec "$q"
+  local id=$BID n; n=$(disp)
+  if is_legacy && [ "$FORCE_LEGACY" != 1 ]; then
+    die "$n ($id) is a legacy bot: delete refused. Backup is allowed (bot backup $id). To delete anyway, add --force-legacy and type the bot name."
+  fi
+  local pid
+  if pid=$(proc_uses_profile "$id"); then die "$n is running (pid $pid). Close its tab/session first."; fi
+  [ "${R[matrix.enabled]:-false}" = true ] && warn "$n is on Matrix: stop it there first (bot-matrix) or it will keep its login until the gateway re-reads profiles"
+  info "will remove ALL bot-related files and menu entries for $n ($id):"
+  bak_inventory | awk -F'\t' '{print "  "$1": "$2}'
+  [ "$DRY" = 1 ] && { [ $do_backup = 1 ] && info "[dry-run] would backup first"; return 0; }
+
+  local action="" hon=${honcho_mode:-0}
+  if [ "$YES" = 1 ] && ! is_legacy; then
+    if [ $do_backup = 1 ]; then action=b; else action=d; fi
+  else
+    # Legacy always requires the typed name, even with --yes.
+    local typed=""
+    if [ -t 0 ] || [ "$YES" != 1 ] || is_legacy; then
+      printf 'Type the bot name (%s) to continue: ' "$n" >&2
+      read -r typed || die "aborted"
+      local tn; tn=$(printf '%s' "$typed" | tr 'A-Z' 'a-z')
+      local nn; nn=$(printf '%s' "$n" | tr 'A-Z' 'a-z')
+      [ "$tn" = "$nn" ] || [ "$typed" = "$id" ] || die "aborted (name did not match)"
+    fi
+    if [ "$YES" = 1 ]; then
+      if [ $do_backup = 1 ]; then action=b; else action=d; fi
+    else
+      printf '[b]ackup then delete / [d]elete without a new backup / [c]ancel: ' >&2
+      read -r action || die "aborted"
+    fi
+  fi
+  case "$action" in
+    b|B|backup) action=b;;
+    d|D|delete|purge) action=d;;
+    c|C|cancel|"") die "aborted";;
+    *) die "aborted";;
+  esac
+  # honcho data: prompt when a workspace may exist and the user did not pass a flag
+  if [ -z "$honcho_mode" ] && [ "$YES" != 1 ]; then
+    if [ -f "$(pdir "$id")/honcho.json" ] || [ "${R[features.honcho]:-}" = true ]; then
+      printf 'Also delete Honcho workspace data for %s on the shared Honcho service? [y/N] ' "$id" >&2
+      local hy; read -r hy || hy=n
+      case "$hy" in y|Y|yes) hon=1;; *) hon=0;; esac
+    fi
+  fi
+  if [ "$action" = b ]; then
+    if [ -n "$out" ]; then cmd_backup "$id" -o "$out"; else cmd_backup "$id"; fi
+  fi
+  bak_erase "$id" "$hon"
+  txn_log delete "$id"
+  info "deleted $n ($id)"
+  info "optional (your terminal): ${H[cmd.hermes]} profile purge-identity $id   # drops gateway routing rows for the removed profile"
 }
 cmd_orphans() { # Hermes profiles with no registry entry
   local sub=${1:-list}; local d n
@@ -1834,7 +2723,16 @@ cmd_migrate_ids() {
 
 # ---------------------------------------------------------------- export / import (sync interface)
 cmd_export() {
-  local out="" ids=(); while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift;; --all) ;; *) ids+=("$(resolve "$1" || die "unknown bot $1")");; esac; shift; done
+  # Portable full-bot alias: bot export BOT -o FILE.tgz  (or --full)
+  local _args=("$@") _out="" _full=0 _bots=()
+  while [ $# -gt 0 ]; do case "$1" in --full) _full=1;; --out|-o) _out=$2; shift;; --all) ;; *) _bots+=("$1");; esac; shift; done
+  set -- "${_args[@]}"
+  if [ $_full -eq 1 ] || { [ -n "$_out" ] && [[ "$_out" == *.tgz || "$_out" == *.tar.gz ]]; }; then
+    [ ${#_bots[@]} -eq 1 ] || die "usage: bot export BOT -o FILE.tgz   (full backup; for a registry-only bundle use --out DIR)"
+    if [ -n "$_out" ]; then cmd_backup "${_bots[0]}" -o "$_out"; else cmd_backup "${_bots[0]}"; fi
+    return
+  fi
+  local out="" ids=(); while [ $# -gt 0 ]; do case "$1" in --full) ;; --out|-o) out=$2; shift;; --all) ;; *) ids+=("$(resolve "$1" || die "unknown bot $1")");; esac; shift; done
   [ ${#ids[@]} -gt 0 ] || mapfile -t ids < <(reg_ids)
   out=${out:-./bots-export-${H[host]}-$TS}; mkdir -p "$out/bots" || die "cannot create $out"
   local id files=""; for id in "${ids[@]}"; do cp "$(regfile "$id")" "$out/bots/$id.toml"; files+="$id = \"$(sha256sum <"$out/bots/$id.toml" | cut -d' ' -f1)\""$'\n'; done
@@ -1843,8 +2741,21 @@ cmd_export() {
   info "exported ${#ids[@]} registry entr$([ ${#ids[@]} = 1 ] && echo y || echo ies) to $out (registry only: no profiles, memories or credentials)"
 }
 cmd_import() {
-  local dir="" replace=0 prov=0; while [ $# -gt 0 ]; do case "$1" in --replace) replace=1;; --provision) prov=1;; -*) die "import: unknown $1";; *) dir=$1;; esac; shift; done
-  [ -f "$dir/manifest.toml" ] || die "usage: bot import DIR [--dry-run] [--replace] [--provision]"
+  local dir="" replace=0 prov=0 as="" force=0 rest=()
+  while [ $# -gt 0 ]; do case "$1" in
+    --replace) replace=1;; --provision) prov=1;; --as) as=$2; shift;; --force) force=1;;
+    -*) die "import: unknown $1";; *) rest+=("$1");; esac; shift; done
+  dir=${rest[0]:-}
+  # Full-bot backup archive (.tgz) or a staged backup dir with MANIFEST.toml
+  if [ -f "$dir" ] && [[ "$dir" == *.tgz || "$dir" == *.tar.gz ]]; then
+    local ra=("$dir"); [ -n "$as" ] && ra+=(--as "$as"); [ $force -eq 1 ] && ra+=(--force)
+    cmd_restore "${ra[@]}"; return
+  fi
+  if [ -d "$dir" ] && [ -f "$dir/MANIFEST.toml" ] && grep -q "format = \"$BAK_FORMAT\"" "$dir/MANIFEST.toml" 2>/dev/null; then
+    # unpack already done; pack a temp tgz? apply via restore after packing is messy — stage apply:
+    die "usage: bot import FILE.tgz   (or a registry export directory with manifest.toml)"
+  fi
+  [ -f "$dir/manifest.toml" ] || die "usage: bot import DIR [--dry-run] [--replace] [--provision]  or  bot import FILE.tgz [--as NEWNAME] [--force]"
   guard_mut
   declare -A M=(); local k v; while IFS=$'\t' read -r k v; do M[$k]=$v; done < <(toml_flat "$dir/manifest.toml")
   [ "${M[format]:-}" = bot-cli-export ] || die "not a bot-cli export"
@@ -2042,8 +2953,11 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot appearance BOT --prompt TEXT | --example N [--moods] [--set-avatar] [--seed N] [--size WxH]
   bot appearance examples
   bot provision BOT                  build profile/sandbox/config for an existing (e.g. imported) entry
-  bot delete BOT [--purge]           archive (default) or permanently remove
-  bot restore ARCHIVE_DIR
+  bot backup BOT [-o PATH]           full .tgz under ~/bot-backups/ (manifest + sha256; includes .env, never printed)
+  bot restore ARCHIVE [--as NEWNAME] [--force]   .tgz backup, or an older delete-archive directory
+  bot delete BOT [--yes] [--backup] [--backup-out PATH] [--honcho-data|--no-honcho-data]
+                                     type the bot name, then [b]ackup-then-delete / [d]elete / [c]ancel
+                                     (legacy bots: refused unless --force-legacy; name still required)
   bot rename BOT NEW_NAME            display name (registry, Hermes display_name/skin, launcher alias);
                                      id and directories never move
   bot edit BOT soul|user|memory|config|profile|registry
@@ -2059,7 +2973,8 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot doctor [BOT]   bot apply [BOT]   bot orphans [list|archive PROFILE]
   bot migrate [--dry-run|--write] [--force]    adopt existing Hermes profiles
   bot migrate-ids [--plan]                     plan moving legacy name-ids to opaque ids
-  bot export [BOT...] [--out DIR]   bot import DIR [--replace] [--provision]
+  bot export [BOT...] [--out DIR]   registry-only sync bundle;  bot export BOT -o FILE.tgz  (alias of backup --full)
+  bot import DIR [--replace] [--provision]   or  bot import FILE.tgz [--as NEWNAME] [--force]
   bot menu | waybar | rows | services | lock-all | ports BOT | resolve NAME | version
 Global: --dry-run  --yes  --force-legacy (let a command rewrite a legacy bot's files; backed up)
 EOF
@@ -2074,6 +2989,7 @@ main() {
   case "$c" in
     list|ls) cmd_list "$@";; show|get) cmd_show "$@";; ports) cmd_ports "$@";; resolve) cmd_resolve "$@";;
     create|new) cmd_create "$@";; provision) cmd_provision "$@";; delete|rm) cmd_delete "$@";; restore) cmd_restore "$@";;
+    backup|bak) cmd_backup "$@";;
     rename) cmd_rename "$@";; edit) cmd_edit "$@";; skills) cmd_skills "$@";; group) cmd_group "$@";;
     enable|disable) cmd_enable "$c" "$@";; sandbox) cmd_sandbox "$@";; desktop) cmd_desktop "$@";; matrix) cmd_matrix "$@";;
     doctor) cmd_doctor "$@";; apply) cmd_apply "$@";; orphans) cmd_orphans "$@";;

@@ -9,7 +9,7 @@ menu/bar entries, all driven from one local registry.
 * One file per bot in `~/.config/bots/bots.d/<id>.toml`; host settings in `~/.config/bots/host.toml`.
 * Bots get an **opaque, permanent id** (`bot-3f9a1c`). The name is a display field, so renaming never
   moves a directory.
-* Nothing is hard-deleted by default: `bot delete` moves everything into an archive you can `bot restore`.
+* `bot backup BOT` writes a mode-600 `.tgz` under `~/bot-backups/` (Hermes profile including `.env`, sandbox, pictures, launchers, desktop/access state, and this bot's Honcho workspace via the API). `bot delete` asks you to type the bot name, then `[b]ackup-then-delete` / `[d]elete` / `[c]ancel`. Legacy bots cannot be deleted without `--force-legacy` (the name is still required); `bot backup` works on them read-only.
 * Never reads or prints credentials. Steps that need a password (Matrix) prompt you in your own terminal.
 
 ## Install
@@ -49,8 +49,11 @@ bot mood ada on|off                   # generic SFW mood system (12 words with g
 bot herdr status                      # plan: one herdr workspace per group, one tab per bot
 bot herdr sync [--group G] [--run]    # create what is missing (never closes anything); --run starts `hermes -p <id>`
 bot disable ada | bot enable ada
-bot delete ada                        # archive (default); --purge asks you to type the id
-bot restore ~/.local/share/bot-cli/archive/bot-3f9a1c-20260101T000000Z
+bot backup ada                        # ~/bot-backups/bot-XXXXXX-ada-<ts>.tgz (or -o PATH)
+bot restore ~/bot-backups/bot-XXXXXX-ada-<ts>.tgz
+bot restore archive.tgz --as Ada2    # new id on collision; --force replaces after backing up the existing bot
+bot delete ada                        # type the name, then [b]ackup-then-delete / [d]elete / [c]ancel
+bot delete ada --yes --backup         # non-interactive backup then delete
 bot menu                              # bemenu picker: chat, desktop, access, edit, skills, rename, group
 ```
 
@@ -169,6 +172,13 @@ bot endpoints ada set voice http://127.0.0.1:8880/v1,model=kokoro
 it (or `bot create` finishing + `--endpoint`). `model_base_url` is still accepted as an alias for
 the chat URL.
 
+## Backup and delete (0.6.0)
+
+* `bot backup BOT [-o PATH]` writes a gzip-compressed archive (mode 600) under `~/bot-backups/` by default, named `<id>-<name>-<timestamp>.tgz`. The archive has `MANIFEST.toml` (format, schema, bot-cli version, bot id, host, time) and `FILES.tsv` (relative path, mode, type, sha256). Restore verifies checksums before writing anything back.
+* Included: the Hermes profile directory (`.env` as-is, mode 600, never printed), sandbox (`~/bots/<id>`), `~/Pictures/<id>` (and character aliases), desktop/VNC/CDP dirs and access state, launcher wrappers in `~/.local/bin` that point at this profile, matching llm-panel/lounge snippets, a herdr tab snapshot if herdr is already running, and Honcho data for **this workspace only** (v3 API; the Honcho service uses one shared Postgres — a full `pg_dump` is never taken).
+* `bot restore ARCHIVE [--as NEWNAME] [--force]` re-registers the bot, restores files and launchers, refreshes waybar/llm-panel feeds, and re-imports the Honcho workspace. It does not start Hermes, herdr, or the Matrix gateway. An older `bot delete` directory archive (`MANIFEST.tsv`) still restores.
+* `bot delete BOT` requires the display name typed back, then `[b]` / `[d]` / `[c]`. `--yes --backup` is the non-interactive path. Honcho workspace deletion is optional (`--honcho-data` / `--no-honcho-data`; default is to leave it). Legacy bots (template `legacy`) are refused unless `--force-legacy` and the name is still typed.
+
 ## Front-ends
 
 * `bot waybar` - JSON for one Waybar custom module (all bots, no per-bot config). See `integrations/`.
@@ -182,9 +192,9 @@ the chat URL.
 
 ## Sync interface
 
-`bot export` writes registry entries plus a checksummed manifest; `bot import` applies them, keeping the
-higher `revision`. This is the contract a future central manager can use to own the data and push
-copies to each host. See DESIGN.md.
+`bot export` (no `.tgz`) still writes registry entries plus a checksummed manifest; `bot import DIR` applies them, keeping the
+higher `revision`. `bot export BOT -o FILE.tgz` and `bot import FILE.tgz` are portable aliases of `bot backup` / `bot restore`.
+See DESIGN.md.
 
 ## Helpers it drives (optional)
 

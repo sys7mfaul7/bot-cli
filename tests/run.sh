@@ -103,10 +103,12 @@ chk "import keeps newer local" '"$B" import "$ex" 2>&1 | grep -q "keep  alpha"'
 sed -i 's/^revision = .*/revision = 99/; s/^group = .*/group = "managed"/' "$ex/bots/alpha.toml"
 chk "import rejects bad checksum" '"$B" import "$ex" 2>&1 | grep -q "alpha: checksum mismatch"'
 
+"$B" backup "$did" -o "$T/delta.tgz" >/dev/null
+chk "backup tgz written mode 600" '[ -f "$T/delta.tgz" ] && [ "$(stat -c %a "$T/delta.tgz")" = 600 ]'
 "$B" --yes delete "$did" >/dev/null 2>&1
-chk "delete archived" '[ ! -e "$HOME/.hermes/profiles/$did" ] && ls "$HOME/.local/share/bot-cli/archive" | grep -q "^$did-"'
-arc=$(ls -d "$HOME/.local/share/bot-cli/archive/$did-"*); "$B" restore "$arc" >/dev/null
-chk "restore" '[ -d "$HOME/.hermes/profiles/$did" ] && [ "$("$B" resolve delta)" = "$did" ]'
+chk "delete removes profile and registry" '[ ! -e "$HOME/.hermes/profiles/$did" ] && [ ! -f "$HOME/.config/bots/bots.d/$did.toml" ]'
+"$B" restore "$T/delta.tgz" >/dev/null
+chk "restore from tgz" '[ -d "$HOME/.hermes/profiles/$did" ] && [ "$("$B" resolve delta)" = "$did" ]'
 chk "orphans lists scratch" '"$B" orphans | grep -q scratch'
 chk "migrate-ids plan" '"$B" migrate-ids --plan | grep -q "Alpha (alpha)"'
 chk "agent refused" '! HERMES_HOME=x "$B" create Foo --no-template >/dev/null 2>&1'
@@ -383,5 +385,71 @@ chk "endpoints set refused on legacy" '! "$B" endpoints alpha set chat http://12
 chk "endpoints show on legacy is read-only" '"$B" endpoints alpha show | grep -q "legacy"'
 chk "unknown endpoint module refused" '! "$B" create "Nope" --endpoint toaster=http://127.0.0.1:9/v1 >/dev/null 2>&1'
 chk "model_base_url remains a chat alias" '"$B" defaults set model_base_url http://127.0.0.1:8095/v1 >/dev/null && "$B" defaults show | grep -q "8095/v1"'
+
+# ---- 0.6.0: full backup/restore .tgz, delete confirmation, legacy refuse
+"$B" create "BakBot" --role assistant --presence neutral --no-honcho --no-voice --no-vision >/dev/null 2>&1 || no "bakbot create"
+bid=$("$B" resolve bakbot)
+bp="$HOME/.hermes/profiles/$bid"
+# marker files (never inspect .env contents in checks — only presence and mode)
+printf 'secret-do-not-print\n' >"$bp/.env"; chmod 600 "$bp/.env"
+mkdir -p "$HOME/bots/$bid/workspace"; echo sandbox-marker >"$HOME/bots/$bid/workspace/marker.txt"
+mkdir -p "$HOME/Pictures/$bid"; echo pic-marker >"$HOME/Pictures/$bid/note.txt"
+# launcher is created by bot label/create; ensure one exists
+[ -x "$HOME/.local/bin/bakbot" ] || printf '#!/bin/sh\nexec hermes -p %s "$@"\n' "$bid" >"$HOME/.local/bin/bakbot" && chmod 755 "$HOME/.local/bin/bakbot"
+
+"$B" backup "$bid" -o "$T/bakbot.tgz" >/dev/null
+chk "bakbot tgz mode 600" '[ "$(stat -c %a "$T/bakbot.tgz")" = 600 ]'
+chk "bakbot archive lists .env path (no contents in listing)" 'tar -tzf "$T/bakbot.tgz" | grep -q "profile/.env"'
+# The check above is awkward: we MAY extract .env for mode/hash in a temp dir, never print it.
+stg="$T/bak-stage"; mkdir -p "$stg"; tar -C "$stg" -xzf "$T/bakbot.tgz"
+chk "archived .env is mode 600" '[ -f "$stg/profile/.env" ] && [ "$(stat -c %a "$stg/profile/.env")" = 600 ]'
+chk "archived .env hash matches live (contents not printed)" '[ "$(sha256sum <"$stg/profile/.env" | awk "{print \$1}")" = "$(sha256sum <"$bp/.env" | awk "{print \$1}")" ]'
+chk "archive manifest format" 'grep -q "format = \"bot-cli-backup\"" "$stg/MANIFEST.toml" && grep -q "bot_id = " "$stg/MANIFEST.toml"'
+chk "archive includes sandbox and pictures" '[ -f "$stg/sandbox/workspace/marker.txt" ] && [ -f "$stg/pictures/$bid/note.txt" ]'
+
+# checksum failure
+cp "$T/bakbot.tgz" "$T/bakbot-bad.tgz"
+# flip a byte in the tarball after we also have a staged FILES.tsv we can pack a bad one
+printf 'tampered\n' >>"$stg/profile/SOUL.md"
+# rebuild a bad tgz from the staged tree without updating FILES.tsv
+tar -C "$stg" --owner=0 --group=0 --numeric-owner -czf "$T/bakbot-bad.tgz" .
+chk "restore rejects checksum mismatch" '! "$B" restore "$T/bakbot-bad.tgz" >/dev/null 2>&1'
+
+# import/export aliases
+"$B" export "$bid" -o "$T/bakbot-alias.tgz" >/dev/null
+chk "export -o .tgz aliases backup" '[ -f "$T/bakbot-alias.tgz" ] && [ "$(stat -c %a "$T/bakbot-alias.tgz")" = 600 ]'
+
+# delete --yes (no backup) then restore
+"$B" --yes delete "$bid" --no-honcho-data >/dev/null 2>&1
+chk "delete --yes removed bakbot" '[ ! -e "$bp" ] && [ ! -f "$HOME/.config/bots/bots.d/$bid.toml" ] && [ ! -e "$HOME/Pictures/$bid/note.txt" ]'
+"$B" restore "$T/bakbot.tgz" >/dev/null
+chk "round-trip restore bakbot" '[ -d "$HOME/.hermes/profiles/$bid" ] && [ "$("$B" resolve bakbot)" = "$bid" ] && [ "$(stat -c %a "$HOME/.hermes/profiles/$bid/.env")" = 600 ] && [ -f "$HOME/bots/$bid/workspace/marker.txt" ] && [ -f "$HOME/Pictures/$bid/note.txt" ]'
+
+# ID collision
+chk "restore collision refused" '! "$B" restore "$T/bakbot.tgz" >/dev/null 2>&1'
+"$B" restore "$T/bakbot.tgz" --as "BakTwo" >/dev/null
+tid=$("$B" resolve baktwo)
+chk "restore --as new name/id" '[ -n "$tid" ] && [ "$tid" != "$bid" ] && [ -d "$HOME/.hermes/profiles/$tid" ] && [ "$("$B" show "$tid" name)" = BakTwo ]'
+
+# interactive backup-then-delete (type name, then b) — BakTwo
+printf '%s\n%s\n' "BakTwo" "b" | "$B" delete "$tid" --no-honcho-data >/dev/null 2>&1
+chk "interactive backup-then-delete" '[ ! -e "$HOME/.hermes/profiles/$tid" ] && ls "$HOME/bot-backups"/*.tgz >/dev/null 2>&1'
+
+# legacy delete refused
+chk "legacy delete refused" '! "$B" --yes delete alpha >/dev/null 2>&1'
+# even with --force-legacy, wrong typed name aborts
+printf '%s\n' "wrong" | "$B" --force-legacy --yes delete alpha >/dev/null 2>&1 || true
+chk "legacy delete still needs typed name" '[ -f "$HOME/.config/bots/bots.d/alpha.toml" ]'
+
+# cleanup throwaway clones (not alpha/legacy, not earlier fixtures if still needed)
+"$B" --yes delete "$bid" >/dev/null 2>&1 || true
+# BakTwo already deleted
+
+# old directory archive still restorable
+mkdir -p "$T/oldarc"
+printf '1\t%s\n' "$T/oldarc-target" >"$T/oldarc/MANIFEST.tsv"
+echo gone >"$T/oldarc/1.oldarc-target"
+"$B" restore "$T/oldarc" >/dev/null
+chk "old delete-archive directory still restores" '[ -f "$T/oldarc-target" ]'
 
 exit $fail

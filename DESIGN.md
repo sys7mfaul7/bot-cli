@@ -1,6 +1,6 @@
 # bot-cli design
 
-Status: v0.3 (templates, library, avatars, appearance; registry-driven integrations, herdr). This document is generic; host-specific notes live outside the repo.
+Status: v0.6 (backup/restore .tgz, delete confirmation; endpoints and roles in 0.5.x). This document is generic; host-specific notes live outside the repo.
 
 ## 1. Goals
 
@@ -79,7 +79,7 @@ Mutating commands refuse to run from a bot's own tool process.
 |---|---|---|
 | `create NAME [--role R] [--personality P] [--presence X] [--template T\|--from BOT\|--no-template] [--group G] [--avatar FILE] [--matrix] [--start-desktop] [--honcho|--no-honcho] [--voice V|--no-voice] [--vision|--no-vision] [--soul FILE] [--id ID]` | validate name/id/library entries; allocate a free vnc/cdp pair (registry + live listeners); write registry; `hermes profile create <id> --no-alias` (never `--clone-from`); render the template's `config.yaml`/`profile.yaml` (Hermes' own defaults kept as `*.hermes-default`, its `_config_version` carried over) or, with `--from`, copy only `config.yaml` + `skills/`; compose `SOUL.md` from role + personality + presence; `USER.md`/`MEMORY.md` starters; `.env.example` and an empty `.env` (600); set `terminal.command_wrapper`, `terminal.cwd`, `browser.cdp_url`, enable the sandbox plugin; create sandbox dirs; generic avatar + mood images; optional custom avatar, desktop start and Matrix step; refresh bars | on any failure the completed steps are undone in reverse (registry removed, new profile moved to the archive, empty sandbox dirs removed) |
 | `provision BOT` | same as create's profile/sandbox/config steps for an existing entry (e.g. after `import`) | idempotent |
-| `delete BOT [--purge]` | refuse while the bot's Hermes process runs; revoke full access; stop desktop; **move** registry entry, profile, sandbox, desktop dirs and access state into `archive/<id>-<ts>/` with a `MANIFEST.tsv`; `--purge` needs the id typed back and then removes the archive | `bot restore ARCHIVE` moves everything back (refuses if any target exists) |
+| `delete BOT [--yes] [--backup]` | refuse while Hermes is running; type the **name**, then `[b]ackup-then-delete` / `[d]elete` / `[c]ancel`. Removes registry, profile, sandbox, pictures, launchers, desktop/access state, and matching menu snippets. Legacy bots need `--force-legacy` and still require the typed name. Honcho workspace data is optional. | `bot backup` first, then `bot restore ARCHIVE.tgz` |
 | `rename BOT NEW` | registry `name`, old name to `aliases`, profile UI title (backup first) | edit back / backup file |
 | `edit BOT soul\|user\|memory\|config\|profile\|registry` | timestamped backup, `$VISUAL`/`$EDITOR`, backup dropped if unchanged | backup file |
 | `skills BOT list\|add DIR\|rm SKILL\|edit SKILL\|hermes ...` | `rm` moves the skill into the archive | move back |
@@ -248,6 +248,15 @@ Built-in URLs for new bots (overridable per module; precedence CLI `--endpoint` 
 read-only. `model_base_url` remains an alias for the chat URL. Code default for `[model] base_url`
 is the router, not `:8080`.
 
+## 6f. Full bot backup and restore (0.6.0)
+
+* **Archive format**: gzip-compressed ustar (`.tgz`, mode 600) with `MANIFEST.toml` (`format = "bot-cli-backup"`, schema, bot-cli version, `bot_id`, `bot_name`, `host`, `created_at`, honcho approach) and `FILES.tsv` (relative path, mode, type, sha256). Default directory: `~/bot-backups/` (`<id>-<name>-<timestamp>.tgz`). System `tar`+`gzip` are used when present; otherwise bot-cli writes a valid stored-deflate `.tgz` so hosts without those tools can still backup.
+* **Contents**: Hermes profile (including `.env`, never printed), sandbox, pictures (`ui.character` and aliases), desktop config/share/state, access state, launchers that reference this profile id, optional herdr/niri/llm-panel/lounge snippets for this id only, and Honcho data.
+* **Honcho**: investigated deployments use one shared API (`127.0.0.1:8000`) and one shared Postgres (plus Redis). Backup **must not** `pg_dump` the whole database (it holds every workspace). Export walks the v3 API (`/v3/workspaces/list`, then peers, sessions, messages, conclusions) and keeps only the workspace named in `honcho.json` (or the bot id). Restore creates that workspace/peers/sessions/messages via the same API. If the API is down, the rest of the archive still proceeds and Honcho is skipped with a warning.
+* **Restore**: verifies checksums; refuses an existing id unless `--force` (existing bot is backed up first) or `--as NEWNAME` (new opaque id). Re-registers, copies files, rewrites launchers, refreshes bar feeds. Does not start or restart Hermes, herdr, llama-local, ComfyUI, or the Matrix gateway. `bot herdr sync` can recreate tabs later. Older directory archives from pre-0.6 `bot delete` (`MANIFEST.tsv`) still restore.
+* **`bot export BOT -o FILE.tgz` / `bot import FILE.tgz`**: aliases of backup/restore. `bot export --out DIR` remains the registry-only sync bundle (section 7).
+* **Tests**: round-trip backup → delete → restore on a throwaway bot in a temporary `HOME`; checksum mismatch is rejected; `--as` allocates a new id; legacy delete is refused.
+
 ## 7. Central management and sync interface
 
 Goal: a separate management service (for example a VM that later also hosts the sandboxes) owns the
@@ -282,7 +291,7 @@ data and keeps a copy on each endpoint. bot-cli stays the endpoint agent.
   `--uninstall` (manifest files only), `--dry-run`.
 * Missing packages are reported, not installed: on Guix the owner installs them.
 * Tests: `tests/run.sh` builds a fake home with stub helpers and exercises migrate, create (with
-  rollback), rename, group, enable/disable, export/import, delete/restore and the bar output.
+  rollback), rename, group, enable/disable, export/import, backup/restore `.tgz`, delete confirmation and the bar output.
 
 ## 9. Later phases
 
