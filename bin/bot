@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.1.0"
+BOT_VERSION="0.2.0"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -16,7 +16,10 @@ SHARE="${BOT_SHARE_DIR:-$HOME/.local/share/bot-cli}"
 ARCH="$SHARE/archive"
 BIN="${BOT_BIN_DIR:-$HOME/.local/bin}"
 SELF_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-TPL_DIR="${BOT_TEMPLATE_DIR:-$SELF_DIR/../templates}"
+ROOT_DIR="$(cd "$SELF_DIR/.." && pwd)"
+TPL_DIR="${BOT_TEMPLATE_DIR:-$ROOT_DIR/templates}"
+LIB_DIR="${BOT_LIBRARY_DIR:-$ROOT_DIR/library}"
+AV_DIR="${BOT_AVATAR_DIR:-$ROOT_DIR/avatars}"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DRY=0; YES=0; JSON=0
 export PATH="$BIN:$HOME/.guix-profile/bin:/run/current-system/profile/bin:$PATH"
@@ -55,7 +58,10 @@ toml_flat() { # FILE -> "section.key<TAB>value" lines (strict TOML subset: strin
 load_host() {
   H=()
   H[host]="$(host_detect)"; H[home]="$HOME"; H[bots_root]="$HOME/bots"; H[hermes_home]="$HOME/.hermes"
-  H[pictures]="$HOME/Pictures"; H[template_bot]=""; H[waybar_signal]=15; H[llm_signal]=14
+  H[pictures]="$HOME/Pictures"; H[template_bot]="builtin"; H[waybar_signal]=15; H[llm_signal]=14
+  H[model.base_url]="http://127.0.0.1:8080/v1"; H[model.name]="local"; H[model.context_length]=32768
+  H[image.kind]="openai"; H[image.url]=""; H[image.model]=""; H[image.allow_lan]=false; H[image.timeout]=900
+  H[cmd.matrix_avatar]="bot-matrix-avatar"
   H[ports.vnc_min]=5910; H[ports.vnc_max]=5949; H[ports.cdp_min]=9333; H[ports.cdp_max]=9372
   H[ports.cdp_offset]=3423   # legacy layout: cdp = vnc + 3423 (5910 -> 9333)
   H[cmd.desktop]="bot-desktop"; H[cmd.access]="bot-access"; H[cmd.sandbox_exec]="bot-sandbox-exec"
@@ -65,7 +71,7 @@ load_host() {
   if [ -f "$HOSTF" ]; then
     local k v; while IFS=$'\t' read -r k v; do H[$k]="$v"; done < <(toml_flat "$HOSTF")
   fi
-  local x; for x in home bots_root hermes_home pictures sandbox_plugin; do H[$x]="${H[$x]/#\~/$HOME}"; done
+  local x; for x in home bots_root hermes_home pictures sandbox_plugin image.comfy_workflow; do [ -n "${H[$x]:-}" ] && H[$x]="${H[$x]/#\~/$HOME}"; done
 }
 host_detect() {
   local h=""; [ -r /etc/hostname ] && h=$(tr -d ' \n\r' </etc/hostname)
@@ -81,12 +87,13 @@ declare -A R=()
 ARR_KEYS=" aliases ui.picture_aliases "
 BOOL_KEYS=" enabled legacy sandbox.enabled desktop.enabled desktop.autostart matrix.enabled mood.enabled "
 INT_KEYS=" schema revision desktop.vnc desktop.cdp "
-ORDER=(schema id name aliases description group enabled legacy origin_host managed_by revision created updated
+ORDER=(schema id name aliases description group enabled legacy origin_host managed_by revision created updated template
        profile.hermes model.preset model.base_url
+       persona.role persona.personality persona.presence
        sandbox.enabled
        desktop.enabled desktop.autostart desktop.vnc desktop.cdp desktop.resolution
        matrix.enabled matrix.mxid
-       ui.color ui.shape ui.character ui.picture_aliases
+       ui.color ui.shape ui.character ui.picture_aliases ui.avatar ui.appearance_prompt ui.appearance_seed
        mood.enabled)
 valid_id() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{1,31}$ ]]; }
 regfile() { printf '%s/%s.toml' "$REG" "$1"; }
@@ -333,65 +340,344 @@ ensure_sandbox() { # ID ; same layout as the bot-access library (mode 700)
   return 0
 }
 
+# ---------------------------------------------------------------- templates / library
+tpl_path() { # NAME -> template dir (user copy in ~/.config/bots/templates wins over the built-in one)
+  local n=${1:-default} d; for d in "$CFG/templates/hermes/$n" "$TPL_DIR/hermes/$n"; do [ -d "$d" ] && { echo "$d"; return 0; }; done; return 1; }
+host_template() { # -> built-in template name from host.toml template_bot ("builtin" | "builtin:NAME"); fails if it names a bot
+  local t=${H[template_bot]:-builtin}; case "$t" in ""|builtin) echo default;; builtin:*) echo "${t#builtin:}";; *) return 1;; esac; }
+yq() { local s=$1; printf "'%s'" "${s//\'/\'\'}"; }
+declare -A V=()
+render_tpl() { # FILE -> stdout with {{KEY}} replaced from V (literal replacement)
+  local s k; s=$(<"$1"); for k in "${!V[@]}"; do s=${s//"{{$k}}"/"${V[$k]}"}; done; printf '%s\n' "$s"; }
+lib_dirs() { printf '%s\n' "$CFG/library" "$LIB_DIR"; }
+lib_file() { # KIND NAME -> path of library entry (user library first)
+  local d; [ -n "${2:-}" ] || return 1
+  while read -r d; do [ -f "$d/$1/$2.md" ] && { echo "$d/$1/$2.md"; return 0; }; done < <(lib_dirs); return 1; }
+lib_field() { awk -v k="$2" 'NR==1&&$0=="---"{fm=1;next} fm&&$0=="---"{exit} fm{i=index($0,":"); if(substr($0,1,i-1)==k){v=substr($0,i+1); sub(/^ +/,"",v); print v; exit}}' "$1"; }
+lib_body() { awk 'NR==1&&$0=="---"{fm=1;next} fm&&$0=="---"{fm=0;next} fm{next} {print}' "$1"; }
+lib_names() { local d f; while read -r d; do for f in "$d/$1"/*.md; do [ -e "$f" ] && { f=${f##*/}; echo "${f%.md}"; }; done; done < <(lib_dirs) | sort -u; }
+example_files() { local d f; while read -r d; do for f in "$d/appearance/examples"/*.txt; do [ -e "$f" ] && echo "$f"; done; done < <(lib_dirs); }
+lib_example() { # N | NAME -> example file
+  local n=$1 f b num; while read -r f; do b=${f##*/}; b=${b%.txt}; num=${b%%-*}
+    if [[ "$n" =~ ^[0-9]+$ ]] && [[ "$num" =~ ^[0-9]+$ ]]; then [ $((10#$num)) = $((10#$n)) ] && { echo "$f"; return 0; }
+    elif [ "$b" = "$n" ] || [ "${b#*-}" = "$n" ]; then echo "$f"; return 0; fi; done < <(example_files); return 1; }
+mood_expr() { local d; while read -r d; do [ -f "$d/appearance/moods.tsv" ] || continue
+    awk -F'\t' -v m="$1" '$1==m{print $2; f=1; exit} END{exit !f}' "$d/appearance/moods.tsv" && return 0; done < <(lib_dirs); echo "with a $1 expression"; }
+cmd_library() {
+  local sub=${1:-list}; shift || true
+  case "$sub" in
+    list|ls) local kinds=("$@"); [ ${#kinds[@]} -gt 0 ] || kinds=(roles personalities presence examples templates)
+      local k n f; for k in "${kinds[@]}"; do info "$k:"
+        case "$k" in
+          examples) while read -r f; do printf '  %-26s %s\n' "$(basename "$f" .txt)" "$(sed -n '1s/^# *//p' "$f")"; done < <(example_files);;
+          templates) for f in "$CFG"/templates/hermes/*/ "$TPL_DIR"/hermes/*/; do [ -d "$f" ] || continue; n=${f%/}; n=${n##*/}
+              printf '  %-26s %s%s\n' "$n" "$(sed -n 's/^description = "\(.*\)"/\1/p' "$f/TEMPLATE.toml" 2>/dev/null)" "$([[ "$f" == "$CFG"/* ]] && echo "  (local)")"; done;;
+          roles|personalities|presence) for n in $(lib_names "$k"); do f=$(lib_file "$k" "$n"); printf '  %-26s %s\n' "$n" "$(lib_field "$f" summary)"; done;;
+          *) die "library kinds: roles personalities presence examples templates";; esac; done;;
+    show) [ $# -ge 2 ] || die "usage: bot library show roles|personalities|presence|examples NAME"
+      local f; if [ "$1" = examples ]; then f=$(lib_example "$2"); else f=$(lib_file "$1" "$2"); fi || die "no $1 entry '$2' (bot library list $1)"; cat "$f";;
+    path) lib_dirs;;
+    *) die "usage: bot library list [KIND...] | show KIND NAME | path";;
+  esac
+}
+cmd_template() {
+  local sub=${1:-list}; shift || true
+  case "$sub" in
+    list) cmd_library list templates;;
+    show) local d; d=$(tpl_path "${1:-default}") || die "no template '${1:-default}'"; info "$d"; (cd "$d" && find . -type f | sort | sed 's|^\./|  |');;
+    init) guard_mut; local n=${1:-}; [[ "$n" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "usage: bot template init NAME [--from TEMPLATE]"
+      local from=default; [ "${2:-}" = --from ] && from=${3:-default}
+      local s; s=$(tpl_path "$from") || die "no template '$from'"; local d="$CFG/templates/hermes/$n"; [ -e "$d" ] && die "$d exists"
+      mkdir -p "$d" && cp -r "$s/." "$d/" && sed -i "s/^name = .*/name = \"$n\"/" "$d/TEMPLATE.toml" 2>/dev/null
+      info "copied '$from' to $d - edit the files there, then: bot create NAME --template $n (or set template_bot = \"builtin:$n\" in host.toml)";;
+    *) die "usage: bot template list | show [NAME] | init NAME [--from TEMPLATE]";;
+  esac
+}
+
+# ---------------------------------------------------------------- avatars
+MOODS=(adoring tender playful wistful longing pouty curious hurt annoyed jealous sad angry)
+pic_dir() { printf '%s/%s' "${H[pictures]}" "${R[ui.character]:-${R[id]}}"; }
+generic_dir() { local p=${1:-neutral} d; for d in "$CFG/avatars/generic/$p" "$AV_DIR/generic/$p"; do [ -f "$d/avatar.png" ] && { echo "$d"; return 0; }; done; echo "$AV_DIR/generic/neutral"; }
+is_generic() { [ -f "$1" ] || return 1; local h; h=$(sha256sum <"$1" | cut -d' ' -f1)
+  grep -qs "^$h " "$AV_DIR/generic/SHA256SUMS" "$CFG/avatars/generic/SHA256SUMS"; }
+img_type() { local m; m=$(od -An -N12 -tx1 "$1" 2>/dev/null | tr -d ' \n')
+  case "$m" in 89504e47*) echo png;; ffd8ff*) echo jpg;; 52494646????????57454250) echo webp;; *) return 1;; esac; }
+rand8() { od -An -N4 -tx1 /dev/urandom | tr -d ' \n'; }
+place_img() { # SRC DEST : copy atomically; a replaced non-generic file is kept as DEST.bak-botcli-TS
+  local src=$1 dst=$2; [ "$DRY" = 1 ] && { info "[dry-run] $src -> $dst"; return 0; }
+  mkdir -p "$(dirname "$dst")" || return 1
+  if [ -f "$dst" ]; then [ "$(sha256sum <"$src")" = "$(sha256sum <"$dst")" ] && return 0
+    is_generic "$dst" || cp -p "$dst" "$dst.bak-botcli-$TS"; fi
+  local t; t=$(mktemp "$(dirname "$dst")/.botcli.XXXXXX") && cp "$src" "$t" && chmod 644 "$t" && mv -f "$t" "$dst"; }
+retire_img() { # FILE : generic copies are removed, anything else is kept as FILE.bak-botcli-TS
+  [ -f "$1" ] || return 0; [ "$DRY" = 1 ] && { info "[dry-run] retire $1"; return 0; }
+  if is_generic "$1"; then rm -f "$1"; else mv -f "$1" "$1.bak-botcli-$TS"; fi; }
+mood_file() { local e; for e in jpg png webp; do [ -f "$1/$2.$e" ] && { echo "$1/$2.$e"; return 0; }; done; return 1; }
+avatar_file() { local e; for e in png jpg webp; do [ -f "$1/avatar.$e" ] && { echo "$1/avatar.$e"; return 0; }; done; return 1; }
+install_generic() { # uses R ; [--reset] [--moods] : generic avatar + mood images where missing or still generic
+  local reset=0 moods=0 a; for a in "$@"; do case "$a" in --reset) reset=1;; --moods) moods=1;; esac; done
+  local id=${R[id]} pd p g f cur m; pd=$(pic_dir); p=$(pdir "$id"); g=$(generic_dir "${R[persona.presence]:-neutral}")
+  cur=$(avatar_file "$pd") || cur=""
+  if [ -z "$cur" ] || is_generic "$cur" || [ $reset = 1 ]; then [ -n "$cur" ] && [ "$cur" != "$pd/avatar.png" ] && retire_img "$cur"; place_img "$g/avatar.png" "$pd/avatar.png"; fi
+  if [ -d "$p" ]; then
+    for f in avatar.png portrait.jpg; do
+      if [ ! -e "$p/assets/$f" ] || is_generic "$p/assets/$f" || [ $reset = 1 ]; then place_img "$g/$f" "$p/assets/$f"; fi; done; fi
+  for m in "${MOODS[@]}"; do cur=$(mood_file "$pd/moods" "$m") || cur=""
+    if [ -z "$cur" ] || is_generic "$cur" || [ $moods = 1 ]; then [ -n "$cur" ] && [ "$cur" != "$pd/moods/$m.png" ] && retire_img "$cur"; place_img "$g/moods/$m.png" "$pd/moods/$m.png"; fi; done
+  return 0
+}
+hermes_assets_from() { # FILE : put an avatar image into the Hermes profile assets (png -> avatar.png, jpg -> portrait.jpg, converted when a converter exists)
+  local f=$1 t p; p="$(pdir "${R[id]}")/assets"; t=$(img_type "$f") || return 1; [ -d "$(pdir "${R[id]}")" ] || return 0
+  local conv=""; command -v magick >/dev/null 2>&1 && conv=magick; [ -z "$conv" ] && command -v convert >/dev/null 2>&1 && conv=convert
+  case "$t" in
+    png) place_img "$f" "$p/avatar.png"
+         if [ -n "$conv" ] && [ "$DRY" = 0 ]; then local tmp; tmp=$(mktemp --suffix=.jpg); "$conv" "$f" -background white -flatten -quality 90 "$tmp" 2>/dev/null && place_img "$tmp" "$p/portrait.jpg"; rm -f "$tmp"; fi;;
+    jpg) place_img "$f" "$p/portrait.jpg"
+         if [ -n "$conv" ] && [ "$DRY" = 0 ]; then local tmp; tmp=$(mktemp --suffix=.png); "$conv" "$f" "$tmp" 2>/dev/null && place_img "$tmp" "$p/avatar.png"; rm -f "$tmp"; fi;;
+    webp) if [ -n "$conv" ] && [ "$DRY" = 0 ]; then local tmp; tmp=$(mktemp --suffix=.png); "$conv" "$f" "$tmp" 2>/dev/null && hermes_assets_from "$tmp"; rm -f "$tmp"
+          else warn "webp avatar: Hermes assets unchanged (no image converter found)"; fi;;
+  esac; return 0; }
+matrix_hint() { [ "${R[matrix.enabled]:-false}" = true ] && info "Matrix avatar: run in your own terminal: bot matrix avatar ${R[id]}"; return 0; }
+cmd_avatar() {
+  local sub=${1:-}; shift || true
+  case "$sub" in
+    show|status) need_id_arg "${1:-}"; must_rec "$1"; local pd p f m n=0 g=0; pd=$(pic_dir); p=$(pdir "$BID")
+      st() { if [ ! -e "$1" ]; then echo missing; elif is_generic "$1"; then echo generic; else echo custom; fi; }
+      info "$(disp) ($BID)  registry ui.avatar = ${R[ui.avatar]:-unset}  presence ${R[persona.presence]:-neutral}"
+      f=$(avatar_file "$pd") || f="$pd/avatar.png"; printf '  %-8s %s\n' "$(st "$f")" "$f"
+      for f in "$p/assets/avatar.png" "$p/assets/portrait.jpg"; do printf '  %-8s %s\n' "$(st "$f")" "$f"; done
+      for m in "${MOODS[@]}"; do f=$(mood_file "$pd/moods" "$m") && { n=$((n+1)); is_generic "$f" && g=$((g+1)); }; done
+      info "  moods: $n/${#MOODS[@]} top-level mood images in $pd/moods ($g generic)"
+      [ "${R[matrix.enabled]:-false}" = true ] && info "  matrix: ${R[matrix.mxid]:-on} (avatar upload: bot matrix avatar $BID)";;
+    set) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local f=${2:-}; [ -f "$f" ] || die "usage: bot avatar set BOT IMAGE_FILE"
+      local t; t=$(img_type "$f") || die "$f is not a PNG, JPEG or WebP image"
+      local pd old; pd=$(pic_dir); f=$(readlink -f "$f")
+      old=$(avatar_file "$pd") && [ "$old" != "$pd/avatar.$t" ] && [ "$old" != "$f" ] && retire_img "$old"
+      [ "$f" = "$pd/avatar.$t" ] || place_img "$f" "$pd/avatar.$t"
+      hermes_assets_from "$pd/avatar.$t"
+      R[ui.avatar]=custom; save_rec; txn_log avatar "$BID set $pd/avatar.$t"
+      info "avatar for $(disp): $pd/avatar.$t (Hermes assets updated)"; matrix_hint;;
+    reset) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local fl=(--reset); [ "${2:-}" = --moods ] && fl+=(--moods)
+      install_generic "${fl[@]}"; R[ui.avatar]="generic:${R[persona.presence]:-neutral}"; save_rec; txn_log avatar "$BID reset ${fl[*]}"
+      info "generic avatar restored for $(disp)$([ ${#fl[@]} = 2 ] && echo " (and the top-level mood images)"); replaced custom files were kept as *.bak-botcli-$TS"; matrix_hint;;
+    init) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; install_generic; [ -n "${R[ui.avatar]:-}" ] || { R[ui.avatar]="generic:${R[persona.presence]:-neutral}"; save_rec; }
+      info "generic images filled in where $(disp) had none (existing images untouched)";;
+    sync) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local f; f=$(avatar_file "$(pic_dir)") || die "no avatar in $(pic_dir) (bot avatar set|reset $BID)"
+      hermes_assets_from "$f"; info "Hermes assets updated from $f"; matrix_hint;;
+    generic) local d; for d in "$AV_DIR"/generic/*/; do [ -d "$d" ] && printf '  %-10s %s\n' "$(basename "$d")" "$d"; done;;
+    *) die "usage: bot avatar show|set BOT FILE|reset BOT [--moods]|init BOT|sync BOT | generic";;
+  esac
+}
+
+# ---------------------------------------------------------------- appearance (local image backend only)
+NSFW_RE='(^|[^a-z])(nsfw|nude|nudes|nudity|naked|topless|bottomless|lingerie|underwear|bikini|explicit|erotic|sexy|sexual|sex|porn|porno|fetish|bdsm|aroused|orgasm|genitals?|nipples?|cleavage|seductive|gore|gory|blood|bloody|corpse)([^a-z]|$)'
+SFW_POS="safe for work, fully clothed, tasteful, friendly, high quality"
+SFW_NEG="nsfw, nudity, nude, naked, cleavage, lingerie, underwear, suggestive, sexual, explicit, gore, blood, violence, weapon, text, watermark, logo, deformed, extra fingers"
+yaml_path() { # FILE a.b.c -> scalar value of a nested block-YAML key (first match)
+  awk -v want="$2" '
+    /^[ \t]*#/ || /^[ \t]*$/ {next}
+    { match($0,/^ */); ind=RLENGTH; line=substr($0,ind+1); if (line ~ /^- /) next
+      i=index(line,":"); if(!i) next
+      k=substr(line,1,i-1); v=substr(line,i+1); sub(/^[ \t]+/,"",v); sub(/[ \t]+#.*$/,"",v)
+      while (n>0 && ind<=lvl[n]) n--
+      n++; lvl[n]=ind; key[n]=k; p=key[1]; for(j=2;j<=n;j++) p=p "." key[j]
+      if (p==want && v!="") { gsub(/^["\047]|["\047]$/,"",v); print v; exit } }' "$1" 2>/dev/null; }
+img_backend() { # -> IMG_KIND IMG_URL IMG_MODEL IMG_SRC
+  IMG_KIND=${H[image.kind]:-openai}; IMG_URL=${H[image.url]:-}; IMG_MODEL=${H[image.model]:-}; IMG_SRC="host.toml [image]"
+  if [ -z "$IMG_URL" ]; then local id cy u; for id in $(reg_ids); do cy="$(pdir "$id")/config.yaml"; [ -f "$cy" ] || continue
+      u=$(yaml_path "$cy" image_gen.openai.base_url); [ -n "$u" ] || continue
+      IMG_URL=$u; IMG_KIND=openai; [ -n "$IMG_MODEL" ] || IMG_MODEL=$(yaml_path "$cy" image_gen.openai.model); IMG_SRC="$id config.yaml image_gen"; break; done; fi
+  [ -n "$IMG_URL" ] || { IMG_URL="http://127.0.0.1:7860/v1"; IMG_SRC="default"; }
+  IMG_URL=${IMG_URL%/}; [ -n "$IMG_MODEL" ] || IMG_MODEL=default; return 0; }
+url_hostport() { local u=${1#*://} h p; u=${u%%/*}; u=${u##*@}
+  if [[ "$u" == \[* ]]; then h=${u%%]*}; h=${h#[}; p=${u##*]}; p=${p#:}; else h=${u%%:*}; p=${u#"$h"}; p=${p#:}; fi
+  [ -n "$p" ] || { case "$1" in https:*) p=443;; *) p=80;; esac; }; printf '%s %s' "$h" "$p"; }
+is_loopback() { case "$1" in 127.*|localhost|::1) return 0;; esac; return 1; }
+is_private() { case "$1" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|*.lan|*.local|*.home.arpa|*.internal) return 0;; esac; [[ "$1" != *.* ]]; }
+img_check_local() { local hp h; hp=$(url_hostport "$IMG_URL"); h=${hp% *}
+  is_loopback "$h" && return 0
+  [ "${H[image.allow_lan]:-false}" = true ] && is_private "$h" && return 0
+  die "image backend $IMG_URL is not local. bot-cli only uses a local backend (loopback, or a LAN host with [image] allow_lan = true); never a cloud API"; }
+img_up() { local hp h p; hp=$(url_hostport "$IMG_URL"); h=${hp% *}; p=${hp#* }
+  if is_loopback "$h"; then port_listening "$p"; else curl -s -o /dev/null --max-time 4 "$IMG_URL/" ; fi; }
+img_start_hint() { [ -n "${H[image.start_hint]:-}" ] && { echo "${H[image.start_hint]}"; return; }
+  case "$IMG_KIND" in comfyui) echo "comfyui-serve      (or your LLM menu: ComfyUI start)";;
+    *) echo "setsid -f sd-serve >>~/.local/state/sd-server.log 2>&1 </dev/null      (or your LLM menu: sd-server start)";; esac; }
+img_gen() { case "$IMG_KIND" in comfyui) img_gen_comfy "$@";; openai|sd|sdcpp) img_gen_openai "$@";; *) die "[image] kind '$IMG_KIND' unknown (openai | comfyui)";; esac; }
+img_gen_openai() { # PROMPT NEG SEED SIZE OUT
+  local full resp code b64
+  full="$1 <sd_cpp_extra_args>{\"negative_prompt\": $(jstr "$2"), \"seed\": $3}</sd_cpp_extra_args>"
+  resp=$(mktemp) || return 1
+  code=$(printf '{"model": %s, "prompt": %s, "n": 1, "size": %s, "response_format": "b64_json", "output_format": "png"}' \
+           "$(jstr "$IMG_MODEL")" "$(jstr "$full")" "$(jstr "$4")" |
+         curl -sS --max-time "${H[image.timeout]:-900}" -H 'Content-Type: application/json' --data-binary @- -o "$resp" -w '%{http_code}' "$IMG_URL/images/generations") \
+    || { rm -f "$resp"; warn "request to $IMG_URL failed"; return 1; }
+  [ "$code" = 200 ] || { warn "backend answered HTTP $code: $(head -c 300 "$resp")"; rm -f "$resp"; return 1; }
+  b64=$(tr -d '\n\r' <"$resp" | sed -n 's/.*"b64_json"[ ]*:[ ]*"\([^"]*\)".*/\1/p' | tr -d '\\'); rm -f "$resp"
+  [ -n "$b64" ] || { warn "no image in the backend response"; return 1; }
+  printf '%s' "$b64" | base64 -d >"$5" 2>/dev/null && img_type "$5" >/dev/null || { rm -f "$5"; warn "the backend returned something that is not an image"; return 1; }
+}
+img_gen_comfy() { # PROMPT NEG SEED SIZE OUT  (workflow: API-format JSON with {{PROMPT}} {{NEGATIVE}} {{SEED}} {{WIDTH}} {{HEIGHT}})
+  local wf=${H[image.comfy_workflow]:-}; wf=${wf/#\~/$HOME}
+  [ -f "$wf" ] || die "[image] comfy_workflow must point to an API-format workflow JSON (see examples/comfyui-workflow.example.json)"
+  local pe ne; pe=$(jstr "$1"); pe=${pe:1:-1}; ne=$(jstr "$2"); ne=${ne:1:-1}
+  local -A V=([PROMPT]=$pe [NEGATIVE]=$ne [SEED]=$3 [WIDTH]=${4%x*} [HEIGHT]=${4#*x})
+  local body pid r i fn sub
+  body="{\"client_id\": \"bot-cli\", \"prompt\": $(render_tpl "$wf")}"
+  r=$(printf '%s' "$body" | curl -sS --max-time 30 -H 'Content-Type: application/json' --data-binary @- "$IMG_URL/prompt") || { warn "ComfyUI /prompt failed"; return 1; }
+  pid=$(printf '%s' "$r" | tr -d '\n' | sed -n 's/.*"prompt_id"[ ]*:[ ]*"\([^"]*\)".*/\1/p'); [ -n "$pid" ] || { warn "ComfyUI refused the workflow: $(printf '%s' "$r" | head -c 300)"; return 1; }
+  for ((i=0; i<${H[image.timeout]:-900}; i+=3)); do
+    r=$(curl -sS --max-time 10 "$IMG_URL/history/$pid" | tr -d '\n') || r=""
+    fn=$(printf '%s' "$r" | grep -o '"filename"[ ]*:[ ]*"[^"]*"[ ]*,[ ]*"subfolder"[ ]*:[ ]*"[^"]*"[ ]*,[ ]*"type"[ ]*:[ ]*"output"' | head -1)
+    [ -n "$fn" ] && break; sleep 3; done
+  [ -n "$fn" ] || { warn "ComfyUI did not finish in time"; return 1; }
+  sub=$(printf '%s' "$fn" | sed 's/.*"subfolder"[ ]*:[ ]*"\([^"]*\)".*/\1/'); fn=$(printf '%s' "$fn" | sed 's/.*"filename"[ ]*:[ ]*"\([^"]*\)".*/\1/')
+  curl -sS --max-time 60 -G --data-urlencode "filename=$fn" --data-urlencode "subfolder=$sub" --data-urlencode "type=output" -o "$5" "$IMG_URL/view" \
+    && img_type "$5" >/dev/null || { rm -f "$5"; warn "could not download the ComfyUI result"; return 1; }
+}
+appearance_examples() { local f; info "example portraits (bot appearance BOT --example N):"
+  while read -r f; do printf '  %-26s %s\n' "$(basename "$f" .txt)" "$(sed -n '1s/^# *//p' "$f")"; done < <(example_files); }
+cmd_appearance() {
+  [ "${1:-}" = examples ] && { appearance_examples; return 0; }
+  local q="" prompt="" ex="" moods=0 seta=0 seed="" size=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --prompt) prompt=${2:-}; shift;; --example) ex=${2:-}; shift;; --moods) moods=1;; --set-avatar) seta=1;;
+    --seed) seed=${2:-}; shift;; --size) size=${2:-}; shift;; --examples) appearance_examples; return 0;;
+    -*) die "appearance: unknown option $1";; *) [ -z "$q" ] && q=$1 || die "appearance: extra argument $1";; esac; shift; done
+  need_id_arg "$q"; [ -n "$prompt$ex" ] || die "usage: bot appearance BOT --prompt \"...\" | --example N [--moods] [--set-avatar] [--seed N] [--size WxH]   (examples: bot appearance examples)"
+  [ "$DRY" = 1 ] || guard_mut; must_rec "$q"; local id=$BID
+  local base="" ef; if [ -n "$ex" ]; then ef=$(lib_example "$ex") || die "no example '$ex' (bot appearance examples)"; base=$(grep -v '^#' "$ef" | tr '\n' ' ' | sed 's/ *$//'); fi
+  [ -n "$prompt" ] && base="${base:+$base, }$prompt"
+  printf '%s' "$base" | tr 'A-Z' 'a-z' | grep -Eq "$NSFW_RE" && die "that prompt is not safe for work; bot appearance only makes SFW images"
+  local pres pf; pf=$(lib_file presence "${R[persona.presence]:-neutral}") && pres=$(lib_field "$pf" appearance); pres=${pres:-a friendly adult person}
+  local pos="$pres, $base, $SFW_POS" neg="$SFW_NEG${H[image.negative]:+, ${H[image.negative]}}"
+  [[ "$seed" =~ ^[0-9]+$ ]] || seed=$(( $(od -An -N4 -tu4 /dev/urandom | tr -d ' ') % 2147483647 ))
+  size=${size:-${H[image.size]:-1024x1024}}; [[ "$size" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || die "--size must look like 1024x1024"
+  img_backend; img_check_local
+  local pd ch stamp; pd=$(pic_dir); ch=${R[ui.character]:-$id}; stamp=$(date +%Y%m%d_%H%M%S)
+  info "backend:  $IMG_KIND $IMG_URL (model $IMG_MODEL; from $IMG_SRC)"
+  info "prompt:   $pos"; info "negative: $neg"; info "seed $seed, size $size"
+  if [ "$DRY" = 1 ]; then info "[dry-run] would save $pd/${ch}_sdlocal_${stamp}_<hex>.png$([ $moods = 1 ] && echo " and ${#MOODS[@]} mood images")"; return 0; fi
+  if ! img_up; then warn "the local image backend ($IMG_URL) is not running; bot-cli does not start it. Start it, then re-run:"; info "  $(img_start_hint)"; exit 4; fi
+  command -v curl >/dev/null 2>&1 || die "curl is needed for image generation"
+  mkdir -p "$pd/moods" || die "cannot create $pd"
+  local out="$pd/${ch}_sdlocal_${stamp}_$(rand8).png"
+  info "generating the portrait on the local backend (this can take a few minutes)…"
+  img_gen "$pos" "$neg" "$seed" "$size" "$out" || die "generation failed (nothing changed)"
+  info "saved $out"
+  R[ui.appearance_prompt]=$base; R[ui.appearance_seed]=$seed
+  if [ $moods = 1 ]; then local m mo cur
+    for m in "${MOODS[@]}"; do mo="$pd/${ch}_sdlocal_${stamp}_$(rand8)_$m.png"; info "  mood $m…"
+      img_gen "$pres, $base, $(mood_expr "$m"), $SFW_POS" "$neg" "$seed" "${H[image.mood_size]:-768x768}" "$mo" || { warn "  $m failed; skipped"; continue; }
+      cur=$(mood_file "$pd/moods" "$m") || cur=""
+      if [ -z "$cur" ] || is_generic "$cur"; then [ -n "$cur" ] && [ "$cur" != "$pd/moods/$m.png" ] && retire_img "$cur"; place_img "$mo" "$pd/moods/$m.png"; info "    -> $pd/moods/$m.png"
+      else mkdir -p "$pd/moods/_sdlocal/$stamp" && cp "$mo" "$pd/moods/_sdlocal/$stamp/$m.png"; info "    kept your $cur; new image in $pd/moods/_sdlocal/$stamp/"; fi
+    done; fi
+  save_rec; txn_log appearance "$id seed=$seed"
+  if [ $seta = 1 ]; then cmd_avatar set "$id" "$out"; else info "use it as the avatar: bot avatar set $id $out"; fi
+}
+
 # ---------------------------------------------------------------- create / provision
+hue_of() { local h; h=$(printf '%s' "$1" | sha256sum | cut -c1-4); printf 'hsl(%d 55%% 48%%)' $(( 16#$h % 360 )); }
+seed_profile() { # uses R ; TEMPLATE_DIR FROM_BOT SOUL_FILE : write the profile files of a fresh Hermes profile
+  local tdir=$1 src=$2 soul=$3 id=${R[id]} p; p=$(pdir "$id")
+  local pr pe ro rf pf; pr=${R[persona.presence]:-neutral}
+  rf=$(lib_file roles "${R[persona.role]:-assistant}") || rf=""; pf=$(lib_file personalities "${R[persona.personality]:-warm}") || pf=""; pe=$(lib_file presence "$pr") || pe=""
+  img_backend
+  V=([NAME]=${R[name]} [ID]=$id [NAME_Q]=$(yq "${R[name]}") [DESCRIPTION_Q]=$(yq "${R[description]:-${R[name]} - local Hermes bot}")
+     [SHAPE]=${R[ui.shape]:-cloud} [COLOR_Q]=$(yq "${R[ui.color]}")
+     [MODEL_BASE_URL]=${H[model.base_url]} [MODEL_NAME]=${H[model.name]} [CONTEXT_LENGTH]=${H[model.context_length]}
+     [WRAPPER]="$BIN/${H[cmd.sandbox_exec]} $id" [CWD]="$(sbdir "$id")/workspace" [CDP_URL]="http://127.0.0.1:${R[desktop.cdp]:-9333}"
+     [IMAGE_BASE_URL]=$IMG_URL [IMAGE_MODEL]=$IMG_MODEL
+     [ROLE]=$([ -n "$rf" ] && lib_body "$rf" || echo "(Describe what ${R[name]} is for; starters: bot library list roles)")
+     [PERSONALITY]=$([ -n "$pf" ] && lib_body "$pf" || echo "(Describe the tone; starters: bot library list personalities)")
+     [PRESENCE]=$([ -n "$pe" ] && lib_body "$pe") [PRONOUNS]=$([ -n "$pe" ] && lib_field "$pe" pronouns))
+  mkdir -p "$p/memories" "$p/skills" "$p/assets"
+  if [ -n "$src" ]; then   # opt-in clone: config.yaml + skills only (never .env, memories or sessions)
+    [ -f "$p/config.yaml" ] && mv -f "$p/config.yaml" "$p/config.yaml.hermes-default"
+    cp "$(pdir "$src")/config.yaml" "$p/config.yaml"
+    [ -d "$(pdir "$src")/skills" ] && cp -rn "$(pdir "$src")/skills/." "$p/skills/" 2>/dev/null || true
+  elif [ -f "$tdir/config.yaml.tmpl" ]; then
+    local ver=""; [ -f "$p/config.yaml" ] && { ver=$(grep -m1 '^_config_version:' "$p/config.yaml" || true); mv -f "$p/config.yaml" "$p/config.yaml.hermes-default"; }
+    { render_tpl "$tdir/config.yaml.tmpl"; [ -n "$ver" ] && printf '%s\n' "$ver"; } | atomic_write "$p/config.yaml" 644
+  fi
+  if [ -f "$tdir/profile.yaml.tmpl" ]; then [ -f "$p/profile.yaml" ] && mv -f "$p/profile.yaml" "$p/profile.yaml.hermes-default"
+    render_tpl "$tdir/profile.yaml.tmpl" | atomic_write "$p/profile.yaml" 600; fi
+  if [ -n "$soul" ]; then cp "$soul" "$p/SOUL.md"; else render_tpl "$tdir/SOUL.md.tmpl" | awk 'NF||!b{print} {b=!NF}' >"$p/SOUL.md"; fi
+  [ -s "$p/memories/USER.md" ] || render_tpl "$tdir/USER.md.tmpl" >"$p/memories/USER.md"
+  [ -s "$p/memories/MEMORY.md" ] || render_tpl "$tdir/MEMORY.md.tmpl" >"$p/memories/MEMORY.md"
+  [ -f "$tdir/.env.example" ] && cp "$tdir/.env.example" "$p/.env.example"
+  [ -e "$p/.env" ] || { printf '# secrets for %s (mode 600; never committed or copied by bot-cli). See .env.example.\n' "$id" >"$p/.env"; chmod 600 "$p/.env"; }
+  [ -d "$tdir/skills" ] && { cp -rn "$tdir/skills/." "$p/skills/" 2>/dev/null || true; rm -f "$p/skills/.gitkeep"; }
+  return 0
+}
 cmd_create() {
   guard_mut
-  local name="" id="" group="default" from="${H[template_bot]}" desc="" matrix=0 start=0 nodesk=0 soul=""
+  local name="" id="" group="default" from="" tname="" desc="" matrix=0 start=0 soul="" notpl=0 role="" pers="" pres="" avatar=""
   while [ $# -gt 0 ]; do case "$1" in
     --name) name=$2; shift;; --id) id=$2; shift;; --group) group=$2; shift;; --from) from=$2; shift;;
-    --no-template) from="";; --description) desc=$2; shift;; --matrix) matrix=1;; --no-matrix) matrix=0;;
-    --start-desktop) start=1;; --soul) soul=$2; shift;;
+    --template) tname=$2; shift;; --no-template) notpl=1;; --description) desc=$2; shift;;
+    --matrix) matrix=1;; --no-matrix) matrix=0;; --start-desktop) start=1;; --soul) soul=$2; shift;;
+    --role) role=$2; shift;; --personality) pers=$2; shift;; --presence) pres=$2; shift;; --avatar) avatar=$2; shift;;
     -*) die "create: unknown option $1";; *) [ -z "$name" ] && name=$1 || die "create: extra argument $1";; esac; shift; done
-  [ -n "$name" ] || die "usage: bot create NAME [--group G] [--from BOT|--no-template] [--matrix|--no-matrix] [--id ID]"
+  [ -n "$name" ] || die "usage: bot create NAME [--role R] [--personality P] [--presence X] [--template T|--from BOT] [--group G] [--avatar FILE] [--matrix] (see: bot library list)"
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,31}$ ]] || die "name: letters, digits, space . _ - (max 32)"
   resolve "$name" >/dev/null 2>&1 && die "a bot named '$name' already exists"
   if [ -n "$id" ]; then valid_id "$id" || die "invalid id '$id'"; else id=$(new_id) || die "could not generate an id"; fi
   [ -e "$(regfile "$id")" ] && die "registry entry $id exists"
   [ -e "$(pdir "$id")" ] && die "Hermes profile $(pdir "$id") already exists"
-  local tpl_id=""; if [ -n "$from" ]; then tpl_id=$(resolve "$from") || { [ -d "$(pdir "$from")" ] && tpl_id=$from; } || die "--from: unknown bot '$from'"; fi
+  local tpl_id=""; if [ -n "$from" ]; then tpl_id=$(resolve "$from") || { [ -f "$(pdir "$from")/config.yaml" ] && tpl_id=$from; } || die "--from: unknown bot '$from'"; fi
+  if [ -z "$tname" ]; then tname=$(host_template) || { warn "host.toml template_bot = \"${H[template_bot]}\" names a bot; cloning is opt-in now (--from). Using the built-in template."; tname=default; }; fi
+  local tdir; tdir=$(tpl_path "$tname") || die "no Hermes template '$tname' (bot template list)"
+  role=${role:-assistant}; pers=${pers:-warm}; pres=${pres:-neutral}
+  lib_file roles "$role" >/dev/null || die "unknown role '$role' (bot library list roles)"
+  lib_file personalities "$pers" >/dev/null || die "unknown personality '$pers' (bot library list personalities)"
+  lib_file presence "$pres" >/dev/null || die "unknown presence '$pres' (bot library list presence)"
   [ -n "$soul" ] && { [ -f "$soul" ] || die "--soul: no such file $soul"; }
+  [ -n "$avatar" ] && { img_type "$avatar" >/dev/null || die "--avatar: $avatar is not a PNG/JPEG/WebP image"; }
   hermes_ok || [ "$DRY" = 1 ] || die "Hermes CLI '${H[cmd.hermes]}' does not run here; run bot create from your own terminal"
   local ports; ports=$(alloc_ports) || die "no free desktop port pair in host.toml [ports]"
   R=([schema]=$SCHEMA [id]=$id [name]=$name [aliases]="" [description]=$desc [group]=$group [enabled]=true [legacy]=false
      [origin_host]=${H[host]} [managed_by]=local [revision]=0 [created]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-     [profile.hermes]=$id [model.preset]=local [sandbox.enabled]=true
+     [template]=$([ -n "$tpl_id" ] && echo "bot:$tpl_id" || { [ $notpl = 1 ] && echo "hermes-default" || echo "builtin:$tname"; })
+     [profile.hermes]=$id [model.preset]=local [model.base_url]=${H[model.base_url]} [sandbox.enabled]=true
      [desktop.enabled]=true [desktop.autostart]=false [desktop.vnc]=${ports% *} [desktop.cdp]=${ports#* } [desktop.resolution]=1600x900
-     [matrix.enabled]=false [matrix.mxid]="" [ui.character]=$id [ui.picture_aliases]="" [mood.enabled]=false)
-  [ -n "$tpl_id" ] && R[template]=$tpl_id
-  info "creating $name -> id $id (group $group, desktop vnc ${R[desktop.vnc]} cdp ${R[desktop.cdp]}${tpl_id:+, template $tpl_id})"
-  [ "$DRY" = 1 ] && { render_rec; info "[dry-run] would: hermes profile create $id --no-alias ${tpl_id:+--clone-from $tpl_id}; seed SOUL/USER/MEMORY; apply config; sandbox dirs; Pictures dir"; return 0; }
+     [matrix.enabled]=false [matrix.mxid]="" [persona.role]=$role [persona.personality]=$pers [persona.presence]=$pres
+     [ui.color]=$(hue_of "$id") [ui.shape]=cloud [ui.character]=$id [ui.picture_aliases]="" [ui.avatar]="generic:$pres" [mood.enabled]=false)
+  info "creating $name -> id $id (group $group; template ${R[template]}; role $role, personality $pers, presence $pres; desktop vnc ${R[desktop.vnc]} cdp ${R[desktop.cdp]})"
+  [ "$DRY" = 1 ] && { render_rec; info "[dry-run] would: hermes profile create $id --no-alias; write config.yaml/profile.yaml/SOUL/USER/MEMORY from $tdir; sandbox dirs; generic avatar + moods in $(pic_dir)"; return 0; }
   trap 'txn_rollback; exit 1' ERR
   set -E
   local p; p=$(pdir "$id")
   save_rec; txn_add "rm -f $(sq "$(regfile "$id")")"
-  local hargs=(profile create "$id" --no-alias); [ -n "$tpl_id" ] && hargs+=(--clone-from "$tpl_id"); [ -n "$desc" ] && hargs+=(--description "$desc")
+  local hargs=(profile create "$id" --no-alias); [ -n "$desc" ] && hargs+=(--description "$desc")
   "${H[cmd.hermes]}" "${hargs[@]}" </dev/null
   mkdir -p "$ARCH"; txn_add "[ -d $(sq "$p") ] && mv $(sq "$p") $(sq "$ARCH/$id-rollback-$TS-profile")"
-  # identity files: always a fresh SOUL for a new bot (a template only lends config + skills)
-  local ttl="$name"
-  if [ -n "$soul" ]; then cp "$soul" "$p/SOUL.md"; else sed "s/{{NAME}}/$ttl/g" "$TPL_DIR/SOUL.md.tmpl" >"$p/SOUL.md"; fi
-  mkdir -p "$p/memories"
-  [ -s "$p/memories/USER.md" ] || cp "$TPL_DIR/USER.md.tmpl" "$p/memories/USER.md"
-  [ -s "$p/memories/MEMORY.md" ] || sed "s/{{NAME}}/$ttl/g" "$TPL_DIR/MEMORY.md.tmpl" >"$p/memories/MEMORY.md"
+  if [ $notpl = 1 ] && [ -z "$tpl_id" ]; then   # Hermes' own default config; identity files still from the template
+    local keep; keep=$(mktemp -d); cp "$tdir"/*.md.tmpl "$tdir/profile.yaml.tmpl" "$tdir/.env.example" "$keep/" 2>/dev/null || true; seed_profile "$keep" "" "$soul"; rm -rf "$keep"
+  else seed_profile "$tdir" "$tpl_id" "$soul"; fi
   apply_profile
   ensure_sandbox "$id"; txn_add "rmdir $(sq "$(sbdir "$id")")/{workspace,tmp,.term} 2>/dev/null; rm -f $(sq "$(sbdir "$id")")/home/{workspace,.guix-profile}; rmdir $(sq "$(sbdir "$id")")/home $(sq "$(sbdir "$id")") 2>/dev/null; true"
-  mkdir -p "${H[pictures]}/$id/moods"
+  install_generic
   trap - ERR; set +E; UNDO=()
+  [ -n "$avatar" ] && { cmd_avatar set "$id" "$avatar" || warn "avatar not set; later: bot avatar set $id FILE"; load_rec "$id"; }
   txn_log create "$id $name"
-  info "created $name ($id): profile $p, sandbox $(sbdir "$id"), desktop vnc ${R[desktop.vnc]} / cdp ${R[desktop.cdp]}"
+  info "created $name ($id): profile $p, sandbox $(sbdir "$id"), desktop vnc ${R[desktop.vnc]} / cdp ${R[desktop.cdp]}, pictures $(pic_dir)"
   if [ $start = 1 ]; then "$0" desktop "$id" start || warn "desktop did not start (see: bot desktop $id status)"; fi
   if [ $matrix = 1 ]; then "$0" matrix add "$id" || warn "Matrix step not finished; later: bot matrix add $id"; fi
   refresh_bars
-  info "chat: ${H[cmd.hermes]} -p $id    edit: bot edit $id soul    desktop: bot desktop $id start"
+  info "chat: ${H[cmd.hermes]} -p $id    edit: bot edit $id soul    look: bot appearance $id --example 1    desktop: bot desktop $id start"
 }
 cmd_provision() { # existing registry entry (e.g. imported) -> profile/sandbox/config
   guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local id=$BID
   if [ ! -d "$(pdir "$id")" ]; then
     hermes_ok || die "Hermes CLI does not run here"
-    local hargs=(profile create "$id" --no-alias); [ -n "${R[template]:-}" ] && [ -d "$(pdir "${R[template]}")" ] && hargs+=(--clone-from "${R[template]}")
-    [ "$DRY" = 1 ] && info "[dry-run] ${H[cmd.hermes]} ${hargs[*]}" || "${H[cmd.hermes]}" "${hargs[@]}" </dev/null || die "hermes profile create failed"
+    local t=${R[template]:-builtin:default} tdir src=""; case "$t" in bot:*) src=${t#bot:}; [ -f "$(pdir "$src")/config.yaml" ] || src="";; esac
+    tdir=$(tpl_path "$( [[ "$t" == builtin:* ]] && echo "${t#builtin:}" || echo default)") || tdir=$(tpl_path default)
+    if [ "$DRY" = 1 ]; then info "[dry-run] ${H[cmd.hermes]} profile create $id --no-alias; seed from ${src:+bot $src + }$tdir"
+    else "${H[cmd.hermes]}" profile create "$id" --no-alias </dev/null || die "hermes profile create failed"; seed_profile "$tdir" "$src" ""; fi
   fi
-  apply_profile; ensure_sandbox "$id"; [ "$DRY" = 1 ] || mkdir -p "${H[pictures]}/${R[ui.character]:-$id}/moods"
+  apply_profile; ensure_sandbox "$id"; [ "$DRY" = 1 ] || install_generic
   refresh_bars; info "provisioned $id"
 }
 
@@ -550,7 +836,15 @@ cmd_matrix() {
          "${H[cmd.matrix_login]}" "$BID" "$@" || die "Matrix helper failed (it may not know '$BID' yet)"
          R[matrix.enabled]=true; [ -n "${H[matrix.server_name]:-}" ] && R[matrix.mxid]="@$BID:${H[matrix.server_name]}"; save_rec; info "registry: matrix enabled";;
     off) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; R[matrix.enabled]=false; save_rec; info "registry: matrix off (login in the profile is untouched)";;
-    *) die "usage: bot matrix status | add BOT [--create] | off BOT";;
+    avatar) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local f=${2:-}
+         [ -n "$f" ] || f=$(avatar_file "$(pic_dir)") || die "no avatar image for $BID (bot avatar set|reset $BID)"
+         img_type "$f" >/dev/null || die "$f is not an image"
+         [ "${R[matrix.enabled]:-false}" = true ] || die "Matrix is off for $BID (bot matrix add $BID first)"
+         local hp; hp=$(command -v "${H[cmd.matrix_avatar]}" 2>/dev/null) || hp="$SELF_DIR/bot-matrix-avatar"; [ -x "$hp" ] || die "Matrix avatar helper not installed"
+         if [ ! -t 0 ] || [ ! -t 1 ]; then info "The Matrix upload uses $BID's access token, so it runs only from your own terminal:"; info "  bot matrix avatar $BID${2:+ $(sq "$2")}"; exit 4; fi
+         info "uploading $f as the Matrix avatar of ${R[matrix.mxid]:-$BID} (the helper uses the token in the profile's .env; bot-cli never sees it)"
+         "$hp" "$(pdir "$BID")" "$f";;
+    *) die "usage: bot matrix status | add BOT [--create] | avatar BOT [FILE] | off BOT";;
   esac
 }
 
@@ -562,6 +856,8 @@ cmd_doctor() {
   meh()  { printf '  warn  %s\n' "$*"; nwarn=$((nwarn+1)); }
   info "host ${H[host]}  registry $REG  ($(reg_ids | wc -l) bots)"
   [ -f "$HOSTF" ] && ok "host.toml" || meh "no $HOSTF (defaults used; run: bot migrate --write or install.sh)"
+  host_template >/dev/null || meh "template_bot = \"${H[template_bot]}\" names a bot: cloning is opt-in now (bot create --from); set template_bot = \"builtin\""
+  tpl_path "$(host_template 2>/dev/null || echo default)" >/dev/null && ok "Hermes template $(tpl_path "$(host_template 2>/dev/null || echo default)")" || bad "Hermes template missing"
   local f; for f in "$HOME"/.config/*-hold-bots; do [ -e "$f" ] && meh "hold flag $f is set: legacy wrappers refuse to start bots on this host"; done
   local seen=" " id
   for id in $(reg_ids); do [ -n "$only" ] && [ "$id" != "$(resolve "$only")" ] && continue
@@ -584,6 +880,7 @@ cmd_doctor() {
       [ -f "$cy" ] && { [ "$(yaml_get "$cy" browser cdp_url)" = "http://127.0.0.1:$c" ] && ok "browser.cdp_url :$c" || bad "browser.cdp_url != http://127.0.0.1:$c (bot apply $id)"; }
       ok "desktop $(desk_state) (vnc $v, cdp $c)"
     fi
+    if [ "${R[legacy]:-false}" != true ]; then local av; av=$(avatar_file "$(pic_dir)") && ok "avatar $av" || meh "no avatar (bot avatar init $id)"; fi
   done
   info "integrations"
   local ba="$HOME/.local/share/bot-sandbox/botaccess.py"
@@ -653,10 +950,21 @@ role = "runner"
 bots_root = "~/bots"
 hermes_home = "~/.hermes"
 pictures = "~/Pictures"
-template_bot = ""
+template_bot = "builtin"
 id_prefix = "bot-"
 waybar_signal = 15
 llm_signal = 14
+
+[model]
+base_url = "http://127.0.0.1:8080/v1"
+name = "local"
+context_length = 32768
+
+[image]
+kind = "openai"
+url = ""
+model = ""
+allow_lan = false
 
 [ports]
 vnc_min = 5910
@@ -671,6 +979,7 @@ desktop = "bot-desktop"
 access = "bot-access"
 sandbox_exec = "bot-sandbox-exec"
 matrix_login = "bot-matrix-login"
+matrix_avatar = "bot-matrix-avatar"
 terminal = "foot"
 
 [matrix]
@@ -793,7 +1102,7 @@ cmd_menu() {
     local acts=("chat (${H[cmd.hermes]} -p $k)")
     [ "${R[desktop.enabled]:-false}" = true ] && { [ "$ds" = up ] && acts+=("desktop view" "desktop stop") || acts+=("desktop start"); }
     [ "$a" = sandbox ] && acts+=("unlock full access 60m") || acts+=("lock (back to sandbox)")
-    acts+=("edit SOUL.md" "edit USER.md" "edit MEMORY.md" "edit config.yaml" "edit registry" "skills" "rename…" "group…" "$([ "${R[enabled]:-true}" = true ] && echo disable || echo enable)" "details" "‹ back")
+    acts+=("edit SOUL.md" "edit USER.md" "edit MEMORY.md" "edit config.yaml" "edit registry" "skills" "appearance (generate portrait)…" "avatar: show" "rename…" "group…" "$([ "${R[enabled]:-true}" = true ] && echo disable || echo enable)" "details" "‹ back")
     local act; act=$(printf '%s\n' "${acts[@]}" | bemenu_pick "$(disp | tr 'a-z' 'A-Z')") || return 0
     case "$act" in
       chat*) term_run "${H[cmd.hermes]} -p $k";;
@@ -808,6 +1117,8 @@ cmd_menu() {
       "edit config.yaml") term_run "$(sq "$self") edit $k config";;
       "edit registry") term_run "$(sq "$self") edit $k registry";;
       skills) term_hold "$(sq "$self") skills $k list";;
+      appearance*) term_hold "$(sq "$self") appearance examples; printf 'example number, or a description: '; read -r a; case \"\$a\" in '') ;; *[!0-9]*) $(sq "$self") appearance $k --prompt \"\$a\" --set-avatar;; *) $(sq "$self") appearance $k --example \"\$a\" --set-avatar;; esac";;
+      "avatar: show") term_hold "$(sq "$self") avatar show $k";;
       rename*) term_hold "printf 'new name for %s: ' $(sq "$(disp)"); read -r n; [ -n \"\$n\" ] && $(sq "$self") rename $k \"\$n\"";;
       group*) term_hold "$(sq "$self") group list; printf 'group for %s: ' $(sq "$(disp)"); read -r g; [ -n \"\$g\" ] && $(sq "$self") group set $k \"\$g\"";;
       disable|enable) "$self" "$act" "$k" >/dev/null 2>&1;;
@@ -824,7 +1135,14 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
 
   bot list [--json|--tsv|--ids] [--all] [--group G] [--with sandbox|desktop|matrix|mood]
   bot show BOT [KEY]                 registry entry + live state
-  bot create NAME [--group G] [--from BOT|--no-template] [--matrix|--no-matrix] [--start-desktop] [--soul FILE] [--id ID]
+  bot create NAME [--role R] [--personality P] [--presence feminine|masculine|neutral] [--group G]
+             [--template T | --from BOT | --no-template] [--avatar FILE] [--matrix|--no-matrix]
+             [--start-desktop] [--soul FILE] [--description TEXT] [--id ID]
+  bot library list [roles|personalities|presence|examples|templates] | show KIND NAME
+  bot template list | show [T] | init NAME [--from T]     local copies of the clean Hermes template
+  bot avatar show BOT | set BOT FILE | reset BOT [--moods] | init BOT | sync BOT | generic
+  bot appearance BOT --prompt TEXT | --example N [--moods] [--set-avatar] [--seed N] [--size WxH]
+  bot appearance examples
   bot provision BOT                  build profile/sandbox/config for an existing (e.g. imported) entry
   bot delete BOT [--purge]           archive (default) or permanently remove
   bot restore ARCHIVE_DIR
@@ -835,7 +1153,7 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
   bot enable|disable BOT
   bot sandbox BOT status|lock|unlock [--for DUR]|toggle|ensure|reset
   bot desktop BOT start|stop|restart|status|view|ports
-  bot matrix status | add BOT [--create] | off BOT
+  bot matrix status | add BOT [--create] | avatar BOT [FILE] | off BOT
   bot doctor [BOT]   bot apply [BOT]   bot orphans [list|archive PROFILE]
   bot migrate [--dry-run|--write] [--force]    adopt existing Hermes profiles
   bot migrate-ids [--plan]                     plan moving legacy name-ids to opaque ids
@@ -859,6 +1177,7 @@ main() {
     enable|disable) cmd_enable "$c" "$@";; sandbox) cmd_sandbox "$@";; desktop) cmd_desktop "$@";; matrix) cmd_matrix "$@";;
     doctor) cmd_doctor "$@";; apply) cmd_apply "$@";; orphans) cmd_orphans "$@";;
     migrate) cmd_migrate "$@";; migrate-ids) cmd_migrate_ids "$@";; export) cmd_export "$@";; import) cmd_import "$@";;
+    library|lib) cmd_library "$@";; template|templates) cmd_template "$@";; avatar) cmd_avatar "$@";; appearance|look) cmd_appearance "$@";;
     menu) cmd_menu;; waybar) cmd_waybar;; rows) cmd_rows;; services) cmd_services;; lock-all) cmd_lock_all;;
     version|--version) echo "bot $BOT_VERSION";; help|-h|--help) usage;;
     *) usage >&2; exit 2;;

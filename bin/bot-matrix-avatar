@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""bot-matrix-avatar PROFILE_DIR IMAGE [--dry-run]   (part of bot-cli; normally run as: bot matrix avatar BOT)
+
+Sets IMAGE (PNG, JPEG or WebP, max 8 MB) as the Matrix avatar of the bot whose Hermes profile is
+PROFILE_DIR. Reads exactly three keys from PROFILE_DIR/.env: MATRIX_HOMESERVER, MATRIX_USER_ID and
+MATRIX_ACCESS_TOKEN (commented-out lines are ignored). The token is only sent to that homeserver for
+the upload and the avatar_url update; it is never printed, logged or written anywhere.
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+KEYS = ("MATRIX_HOMESERVER", "MATRIX_USER_ID", "MATRIX_ACCESS_TOKEN")
+TYPES = {b"\x89PNG": ("image/png", "png"), b"\xff\xd8\xff": ("image/jpeg", "jpg")}
+
+
+def env_keys(path):
+    out = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("export "):
+                s = s[7:].lstrip()
+            k, sep, v = s.partition("=")
+            k = k.strip()
+            if sep and k in KEYS:
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                out[k] = v
+    return out
+
+
+def image_type(data):
+    for magic, t in TYPES.items():
+        if data.startswith(magic):
+            return t
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ("image/webp", "webp")
+    return None
+
+
+def call(method, url, token, data=None, ctype=None):
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + token)
+    if ctype:
+        req.add_header("Content-Type", ctype)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        body = e.read()[:300].decode("utf-8", "replace")
+        sys.exit(f"homeserver answered HTTP {e.code} for {urllib.parse.urlsplit(url).path}: {body}")
+    except urllib.error.URLError as e:
+        sys.exit(f"cannot reach the homeserver: {e.reason}")
+
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--")]
+    dry = "--dry-run" in argv
+    if len(args) != 2 or set(a for a in argv if a.startswith("--")) - {"--dry-run"}:
+        sys.exit(__doc__)
+    prof, img = args
+    envp = os.path.join(prof, ".env")
+    if not os.path.isfile(envp):
+        sys.exit(f"no {envp}: log the bot in first (bot matrix add <bot>)")
+    cfg = env_keys(envp)
+    missing = [k for k in KEYS if not cfg.get(k)]
+    if missing:
+        sys.exit("the profile's .env lacks " + ", ".join(missing) + " (bot matrix add <bot> first)")
+    hs = cfg["MATRIX_HOMESERVER"].rstrip("/")
+    if urllib.parse.urlsplit(hs).scheme not in ("http", "https"):
+        sys.exit("MATRIX_HOMESERVER is not an http(s) URL")
+    mxid = cfg["MATRIX_USER_ID"]
+    with open(img, "rb") as f:
+        data = f.read()
+    t = image_type(data)
+    if not t:
+        sys.exit(f"{img} is not a PNG, JPEG or WebP image")
+    if len(data) > 8 * 1024 * 1024:
+        sys.exit(f"{img} is larger than 8 MB")
+    if dry:
+        print(f"[dry-run] would upload {img} ({len(data)} bytes, {t[0]}) to {hs} and set it as the avatar of {mxid}")
+        return
+    tok = cfg["MATRIX_ACCESS_TOKEN"]
+    up = call("POST", f"{hs}/_matrix/media/v3/upload?filename=avatar.{t[1]}", tok, data, t[0])
+    uri = up.get("content_uri", "")
+    if not uri.startswith("mxc://"):
+        sys.exit("upload did not return an mxc:// URI")
+    call("PUT", f"{hs}/_matrix/client/v3/profile/{urllib.parse.quote(mxid, safe='')}/avatar_url", tok,
+         json.dumps({"avatar_url": uri}).encode(), "application/json")
+    tok = None
+    print(f"OK: Matrix avatar of {mxid} set to {uri}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit("\ncancelled")

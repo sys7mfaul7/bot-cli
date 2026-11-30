@@ -3,7 +3,7 @@
 # desktop helper, then exercises migrate / create / rename / delete / restore / export / import.
 set -u; [ -n "${BOT_TEST_DEBUG:-}" ] && set -x
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=${BOT_TEST_TMP:-$(mktemp -d)}; [ -n "${BOT_TEST_TMP:-}" ] || trap 'rm -rf "$T"' EXIT
 export HOME="$T/home"; mkdir -p "$HOME/.local/bin" "$HOME/.hermes/profiles" "$HOME/Pictures/alpha" "$HOME/Pictures/Bravo"
 unset HERMES_HOME HERMES_REAL_HOME
 B="$ROOT/bin/bot"; fail=0
@@ -14,7 +14,7 @@ mkprof() { local id=$1 cdp=$2 title=$3 p="$HOME/.hermes/profiles/$1"; mkdir -p "
   printf 'model:\n  base_url: http://127.0.0.1:8095/v1\ndisplay:\n  skin: %s\nplugins:\n  enabled:\n    - honcho\n    - bot-sandbox\n\nbrowser:\n  backend: off\n  cdp_url: http://127.0.0.1:%s\nterminal:\n  backend: local\n  command_wrapper: %s/.local/bin/bot-sandbox-exec %s   # comment\n  cwd: %s/bots/%s/workspace\n' "$id" "$cdp" "$HOME" "$id" "$HOME" "$id" >"$p/config.yaml"
   printf 'description: test bot %s\nui_meta:\n  hermes-bots:\n    shape: cloud\n    color: hsl(1 2%% 3%%)\n    title: %s\n' "$id" "$title" >"$p/profile.yaml"
   printf '# skill\n' >"$p/skills/web/search/SKILL.md"; echo '{}' >"$p/mood.json"; mkdir -p "$HOME/bots/$id/home" "$HOME/bots/$id/workspace"; }
-mkprof alpha 9333 Alpha; mkprof bravo 9334 "''"; mkdir -p "$HOME/.hermes/profiles/scratch"
+mkprof alpha 9333 Alpha; printf 'SECRET_TOKEN=do-not-copy\n' >"$HOME/.hermes/profiles/alpha/.env"; mkprof bravo 9334 "''"; mkdir -p "$HOME/.hermes/profiles/scratch"
 cat >"$HOME/.local/bin/bot-desktop" <<'X'
 #!/bin/sh
 ports_of() { case "$1" in alpha) echo "5910 9333";; bravo) echo "5911 9334";; *) return 1;; esac; }
@@ -25,7 +25,7 @@ cat >"$HOME/.local/bin/hermes" <<'X'
 [ "$1" = --version ] && { echo "hermes stub"; exit 0; }
 if [ "$1 $2" = "profile create" ]; then n=$3; d="$HOME/.hermes/profiles/$n"; mkdir -p "$d"
   case " $* " in *" --clone-from "*) src=$(printf '%s\n' "$@" | awk 'p{print;exit} /--clone-from/{p=1}'); cp "$HOME/.hermes/profiles/$src/config.yaml" "$d/"; cp "$HOME/.hermes/profiles/$src/SOUL.md" "$d/" 2>/dev/null; cp -r "$HOME/.hermes/profiles/$src/skills" "$d/";;
-  *) printf 'model:\n  provider: x\n' >"$d/config.yaml";; esac; exit 0; fi
+  *) printf 'model:\n  provider: x\n_config_version: 7\n' >"$d/config.yaml"; printf 'description: x\n' >"$d/profile.yaml";; esac; exit 0; fi
 echo "hermes stub: $*"
 X
 cat >"$HOME/.local/bin/bot-access" <<'X'
@@ -94,4 +94,75 @@ chk "restore" '[ -d "$HOME/.hermes/profiles/$did" ] && [ "$("$B" resolve delta)"
 chk "orphans lists scratch" '"$B" orphans | grep -q scratch'
 chk "migrate-ids plan" '"$B" migrate-ids --plan | grep -q "Alpha (alpha)"'
 chk "agent refused" '! HERMES_HOME=x "$B" create Foo --no-template >/dev/null 2>&1'
+
+# ---- 0.2: built-in template, library, avatars, appearance
+HT="$HOME/.config/bots/host.toml"
+sed -i 's|^base_url = .*|base_url = "http://127.0.0.1:8095/v1"|' "$HT"
+chk "clone did not copy .env" '! grep -q do-not-copy "$HOME/.hermes/profiles/$nid/.env" 2>/dev/null'
+"$B" create "Foxtrot" --role technician --personality direct --presence feminine >/dev/null 2>&1 || no "builtin create exit"
+fid=$("$B" resolve foxtrot); fp="$HOME/.hermes/profiles/$fid"
+chk "builtin config rendered" 'grep -q "base_url: http://127.0.0.1:8095/v1" "$fp/config.yaml" && ! grep -q "{{" "$fp/config.yaml" "$fp/profile.yaml" "$fp/SOUL.md"'
+chk "config version carried" 'grep -q "^_config_version: 7" "$fp/config.yaml" && [ -f "$fp/config.yaml.hermes-default" ]'
+chk "builtin wrapper/cdp" 'grep -q "command_wrapper: $HOME/.local/bin/bot-sandbox-exec $fid$" "$fp/config.yaml" && grep -q "cdp_url: http://127.0.0.1:$("$B" ports "$fid" | cut -d" " -f2)" "$fp/config.yaml"'
+chk "profile.yaml title" 'grep -q "title: '"'"'Foxtrot'"'"'" "$fp/profile.yaml"'
+chk "SOUL composed from library" 'grep -q "hands-on technician" "$fp/SOUL.md" && grep -q "Lead with the answer" "$fp/SOUL.md" && grep -q "she/her" "$fp/SOUL.md"'
+chk "env starter 600, no values" '[ "$(stat -c %a "$fp/.env")" = 600 ] && [ -f "$fp/.env.example" ] && ! grep -q "^[A-Z_]*=." "$fp/.env.example"'
+chk "registry persona" '[ "$("$B" show "$fid" persona.role)" = technician ] && [ "$("$B" show "$fid" template)" = builtin:default ]'
+if command -v python3 >/dev/null; then chk "builtin config is YAML" 'python3 -c "import sys,yaml; yaml.safe_load(open(sys.argv[1]))" "$fp/config.yaml" 2>/dev/null || ! python3 -c "import yaml" 2>/dev/null'; fi
+chk "generic avatar installed" '[ -f "$HOME/Pictures/$fid/avatar.png" ] && [ -f "$fp/assets/avatar.png" ] && [ -f "$fp/assets/portrait.jpg" ] && [ "$(ls "$HOME/Pictures/$fid/moods" | wc -l)" = 12 ]'
+chk "generic avatar is the feminine set" 'cmp -s "$HOME/Pictures/$fid/avatar.png" "$ROOT/avatars/generic/feminine/avatar.png"'
+chk "avatar show" '"$B" avatar show "$fid" | grep -q "generic .*avatar.png"'
+chk "unknown role refused" '! "$B" create Golf --role astronaut >/dev/null 2>&1'
+chk "library list" '"$B" library list | grep -q "technician" && "$B" library list examples | grep -q "01-friendly-professional"'
+chk "library show" '"$B" library show presence neutral | grep -q they/them'
+"$B" template init mine >/dev/null; chk "template init" '[ -f "$HOME/.config/bots/templates/hermes/mine/SOUL.md.tmpl" ] && "$B" template list | grep -q "mine.*(local)"'
+printf '# {{NAME}} custom\n' >"$HOME/.config/bots/templates/hermes/mine/SOUL.md.tmpl"
+"$B" create Hotel --template mine >/dev/null 2>&1; hid=$("$B" resolve hotel)
+chk "create from local template" 'grep -q "^# Hotel custom" "$HOME/.hermes/profiles/$hid/SOUL.md"'
+sed -i 's/^template_bot = .*/template_bot = "alpha"/' "$HT"
+io=$("$B" create India 2>&1)
+chk "template_bot naming a bot is not cloned" 'echo "$io" | grep -q "cloning is opt-in" && [ -f "$HOME/.hermes/profiles/$("$B" resolve india)/.env" ] && ! grep -q do-not-copy "$HOME/.hermes/profiles/$("$B" resolve india)/.env"'
+sed -i 's/^template_bot = .*/template_bot = "builtin"/' "$HT"
+# avatar set / reset
+cp "$ROOT/avatars/generic/masculine/moods/curious.png" "$T/custom.png"; printf 'x' >>"$T/custom.png"
+"$B" avatar set "$fid" "$T/custom.png" >/dev/null
+chk "avatar set" 'cmp -s "$T/custom.png" "$HOME/Pictures/$fid/avatar.png" && cmp -s "$T/custom.png" "$fp/assets/avatar.png" && [ "$("$B" show "$fid" ui.avatar)" = custom ]'
+chk "avatar set rejects non-image" '! "$B" avatar set "$fid" "$HT" >/dev/null 2>&1'
+"$B" avatar reset "$fid" >/dev/null
+chk "avatar reset keeps backup" 'cmp -s "$HOME/Pictures/$fid/avatar.png" "$ROOT/avatars/generic/feminine/avatar.png" && ls "$HOME/Pictures/$fid/" | grep -q "avatar.png.bak-botcli-"'
+cp "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png"; "$B" avatar init "$fid" >/dev/null
+chk "avatar init keeps custom moods" 'cmp -s "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png"'
+chk "matrix avatar needs a terminal" '"$B" matrix avatar "$fid" </dev/null 2>&1 | grep -q "Matrix is off"'
+# appearance
+chk "appearance refuses NSFW" '"$B" appearance "$fid" --prompt "nude beach" 2>&1 | grep -q "not safe for work"'
+out=$("$B" appearance "$fid" --example 2 --dry-run 2>&1)
+chk "appearance dry-run uses example + SFW" 'echo "$out" | grep -q "workbench" && echo "$out" | grep -q "safe for work" && echo "$out" | grep -q "a friendly adult woman"'
+chk "appearance discovers backend from config" 'echo "$out" | grep -q "config.yaml image_gen"'
+sed -i 's|^url = .*|url = "https://images.example.com/v1"|' "$HT"
+chk "appearance refuses non-local" '"$B" appearance "$fid" --example 1 2>&1 | grep -q "not local"'
+sed -i 's|^url = .*|url = "http://127.0.0.1:1/v1"|' "$HT"
+"$B" appearance "$fid" --example 1 >"$T/down.txt" 2>&1; rc=$?
+chk "appearance: backend down -> exit 4 + start hint" '[ $rc = 4 ] && grep -q "sd-serve" "$T/down.txt"'
+if command -v python3 >/dev/null && command -v curl >/dev/null; then
+  python3 "$ROOT/tests/mock_backend.py" "$T/port" "$T/req.log" "$ROOT/avatars/generic/neutral/avatar.png" & MPID=$!
+  for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/port" ] && break; sleep 0.3; done; MP=$(cat "$T/port")
+  sed -i "s|^url = .*|url = \"http://127.0.0.1:$MP/v1\"|" "$HT"
+  "$B" appearance "$fid" --prompt "short curly hair, green scarf" --moods --seed 42 >"$T/gen.txt" 2>&1 || no "appearance run: $(tail -3 "$T/gen.txt")"
+  chk "appearance saved <id>_sdlocal_ portrait" 'ls "$HOME/Pictures/$fid/" | grep -Eq "^${fid}_sdlocal_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}\.png$"'
+  chk "request is SFW with negative prompt + seed" 'grep -q "safe for work" "$T/req.log" && grep -q "negative_prompt" "$T/req.log" && grep -q "\\\\\"seed\\\\\": 42" "$T/req.log"'
+  chk "moods replaced generic, kept custom" '! cmp -s "$HOME/Pictures/$fid/moods/tender.png" "$ROOT/avatars/generic/feminine/moods/tender.png" && cmp -s "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png" && ls "$HOME/Pictures/$fid/moods/_sdlocal/"*/sad.png >/dev/null'
+  chk "appearance recorded" '[ "$("$B" show "$fid" ui.appearance_seed)" = 42 ]'
+  # ComfyUI path
+  printf '{"3": {"class_type": "KSampler", "inputs": {"seed": {{SEED}}, "text": "{{PROMPT}}", "neg": "{{NEGATIVE}}", "w": {{WIDTH}}, "h": {{HEIGHT}}}}}\n' >"$T/wf.json"
+  sed -i "s|^kind = .*|kind = \"comfyui\"\ncomfy_workflow = \"$T/wf.json\"|; s|^url = .*|url = \"http://127.0.0.1:$MP\"|" "$HT"
+  "$B" appearance "$fid" --example 3 --seed 7 >"$T/comfy.txt" 2>&1 || no "comfy run: $(tail -3 "$T/comfy.txt")"
+  chk "comfyui workflow filled + result saved" 'grep -q "\"/prompt\"" "$T/req.log" && grep -q "\"seed\": 7" "$T/req.log" && [ "$(ls "$HOME/Pictures/$fid/" | grep -c "_sdlocal_")" -ge 2 ]'
+  # Matrix avatar helper (mock homeserver)
+  printf '# x\nMATRIX_HOMESERVER=http://127.0.0.1:%s\nMATRIX_USER_ID=@fox:example.test\nMATRIX_ACCESS_TOKEN="tok-123"\n#OFF# MATRIX_ACCESS_TOKEN=old\n' "$MP" >"$T/mx.env"
+  mkdir -p "$T/mxprof"; cp "$T/mx.env" "$T/mxprof/.env"
+  mo=$("$ROOT/bin/bot-matrix-avatar" "$T/mxprof" "$ROOT/avatars/generic/neutral/avatar.png" 2>&1)
+  chk "matrix avatar helper uploads + sets avatar_url" 'echo "$mo" | grep -q "mxc://example.test/abc" && grep -q "avatar_url" "$T/req.log" && grep -q "%40fox%3Aexample.test" "$T/req.log"'
+  chk "matrix helper never prints the token" '! echo "$mo" | grep -q tok-123'
+  kill $MPID 2>/dev/null
+fi
 exit $fail

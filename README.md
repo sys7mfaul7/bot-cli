@@ -30,9 +30,14 @@ Uninstall: `install.sh --uninstall` (removes code only; registry, archives and s
 
 ```sh
 bot list                              # id, name, group, access, desktop, ports, matrix
-bot create "Ada" --group lab          # new id, Hermes profile, sandbox, desktop ports, menu + bar entries
-bot create "Ada" --from bot-0a0a0a    # clone config + skills from another bot (SOUL.md is always fresh)
+bot create "Ada" --group lab          # new id, clean Hermes profile from the built-in template, sandbox,
+                                      # desktop ports, generic avatar + mood images, menu + bar entries
+bot create "Ada" --role technician --personality direct --presence feminine
+bot create "Ada" --from bot-0a0a0a    # opt-in: copy config.yaml + skills from another bot (never its .env)
 bot create "Ada" --matrix             # also run the Matrix login helper (prompts for the password)
+bot library list                      # roles, personalities, presence, example portraits, templates
+bot appearance ada --example 2 --moods --set-avatar   # portrait + mood images on the LOCAL image backend
+bot avatar set ada ~/face.png | bot avatar reset ada [--moods] | bot avatar show ada
 bot edit ada soul|user|memory|config|profile|registry
 bot skills ada list | add DIR | rm SKILL | edit SKILL
 bot rename ada "Ada Lovelace"         # display name only; old name kept as an alias
@@ -44,6 +49,34 @@ bot delete ada                        # archive (default); --purge asks you to t
 bot restore ~/.local/share/bot-cli/archive/bot-3f9a1c-20260101T000000Z
 bot menu                              # bemenu picker: chat, desktop, access, edit, skills, rename, group
 ```
+
+## Templates, library and avatars
+
+* **Built-in Hermes template** (`templates/hermes/default/`): boilerplate `config.yaml` and `profile.yaml`
+  (model URL, sandbox wrapper, desktop CDP port and local image backend filled in from `host.toml` at
+  create time), clean `SOUL.md` / `USER.md` / `MEMORY.md` starters, an empty `skills/` and a key-only
+  `.env.example`. `bot template init mine` copies it to `~/.config/bots/templates/hermes/mine` for
+  your own clean files; select it with `--template mine` or `template_bot = "builtin:mine"`.
+  Cloning another bot is opt-in (`--from`) and never copies `.env`, memories or sessions.
+* **Library** (`library/`): `roles/`, `personalities/`, `presence/` (feminine, masculine, neutral) and
+  `appearance/examples/`. `bot create --role R --personality P --presence X` composes them into
+  SOUL.md. Entries in `~/.config/bots/library/<kind>/` add to or override the built-in ones.
+* **Generic avatars** (`avatars/generic/<presence>/`): simple SFW silhouettes drawn by
+  `tools/gen-avatars.py` (an avatar, a portrait and one image per mood). Every new bot gets them
+  until you replace them; bot-cli recognises its own generic images by checksum and never overwrites
+  an image you made.
+* **Appearance** (`bot appearance`): generates a portrait (and with `--moods` one image per mood) on
+  the **local** image backend only: an OpenAI-style `/v1/images/generations` server such as
+  stable-diffusion.cpp's sd-server, or ComfyUI with a workflow file. Non-local URLs are refused, prompts
+  are kept safe for work, and if the backend is down bot-cli prints how to start it and exits.
+  Images are saved as `<id>_sdlocal_<date>_<time>_<hex>.png` in the bot's picture folder.
+
+| Where the avatar goes | Now | Later |
+|---|---|---|
+| `~/Pictures/<id>/avatar.*` and `moods/<mood>.png` | yes (`bot avatar`, `bot appearance`) | |
+| Hermes profile `assets/avatar.png`, `assets/portrait.jpg` | yes | |
+| mood/portrait scripts that read `~/Pictures/<id>/moods` | yes, via the folder layout | per-bot mood tables |
+| Matrix avatar | `bot matrix avatar BOT` (you run it; uses the bot's own token) | central manager |
 
 ## Front-ends
 
@@ -60,7 +93,7 @@ copies to each host. See DESIGN.md.
 ## Helpers it drives (optional)
 
 `bot` delegates to these when they exist (names are configurable in `host.toml [cmd]`):
-`hermes` (profiles), `bot-desktop` (headless sway + wayvnc + Chromium), `bot-access` / `bot-sandbox-exec`
+`hermes` (profiles), `bot-matrix-avatar` (shipped here; Python stdlib), `bot-desktop` (headless sway + wayvnc + Chromium), `bot-access` / `bot-sandbox-exec`
 (bubblewrap sandbox with time-limited full access), `bot-matrix-login` (Matrix). Without them the
 registry, menus and bar still work; the matching subcommands report what is missing.
 

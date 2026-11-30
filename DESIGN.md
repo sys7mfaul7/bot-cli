@@ -1,6 +1,6 @@
 # bot-cli design
 
-Status: v0.1 (phase 2). This document is generic; host-specific notes live outside the repo.
+Status: v0.2 (templates, library, avatars, appearance). This document is generic; host-specific notes live outside the repo.
 
 ## 1. Goals
 
@@ -77,7 +77,7 @@ Mutating commands refuse to run from a bot's own tool process.
 
 | Command | Steps | Rollback |
 |---|---|---|
-| `create NAME [--group G] [--from BOT\|--no-template] [--matrix\|--no-matrix] [--start-desktop] [--soul FILE] [--id ID]` | validate name/id; allocate a free vnc/cdp pair (registry + live listeners); write registry; `hermes profile create <id> --no-alias [--clone-from T]`; fresh `SOUL.md`/`USER.md`/`MEMORY.md` from templates; set `terminal.command_wrapper`, `terminal.cwd`, `browser.cdp_url`, enable the sandbox plugin; create sandbox dirs; create pictures dir; optional desktop start and Matrix step; refresh bars | on any failure the completed steps are undone in reverse (registry removed, new profile moved to the archive, empty sandbox dirs removed) |
+| `create NAME [--role R] [--personality P] [--presence X] [--template T\|--from BOT\|--no-template] [--group G] [--avatar FILE] [--matrix] [--start-desktop] [--soul FILE] [--id ID]` | validate name/id/library entries; allocate a free vnc/cdp pair (registry + live listeners); write registry; `hermes profile create <id> --no-alias` (never `--clone-from`); render the template's `config.yaml`/`profile.yaml` (Hermes' own defaults kept as `*.hermes-default`, its `_config_version` carried over) or, with `--from`, copy only `config.yaml` + `skills/`; compose `SOUL.md` from role + personality + presence; `USER.md`/`MEMORY.md` starters; `.env.example` and an empty `.env` (600); set `terminal.command_wrapper`, `terminal.cwd`, `browser.cdp_url`, enable the sandbox plugin; create sandbox dirs; generic avatar + mood images; optional custom avatar, desktop start and Matrix step; refresh bars | on any failure the completed steps are undone in reverse (registry removed, new profile moved to the archive, empty sandbox dirs removed) |
 | `provision BOT` | same as create's profile/sandbox/config steps for an existing entry (e.g. after `import`) | idempotent |
 | `delete BOT [--purge]` | refuse while the bot's Hermes process runs; revoke full access; stop desktop; **move** registry entry, profile, sandbox, desktop dirs and access state into `archive/<id>-<ts>/` with a `MANIFEST.tsv`; `--purge` needs the id typed back and then removes the archive | `bot restore ARCHIVE` moves everything back (refuses if any target exists) |
 | `rename BOT NEW` | registry `name`, old name to `aliases`, profile UI title (backup first) | edit back / backup file |
@@ -87,6 +87,10 @@ Mutating commands refuse to run from a bot's own tool process.
 | `sandbox BOT status\|lock\|unlock [--for DUR]\|toggle\|ensure\|reset` | delegates access changes to the access helper; `reset` archives the sandbox home | restore from archive |
 | `desktop BOT start\|stop\|restart\|status\|view\|ports` | delegates to the desktop helper with the registry ports | stop |
 | `matrix status\|add BOT [--create]\|off BOT` | `add` runs the Matrix login helper interactively (it prompts for the password; bot-cli never sees it), then marks the registry | `off` |
+| `library list\|show`, `template list\|show\|init` | read the library / copy the built-in template to `~/.config/bots/templates/hermes/NAME` | delete the copy |
+| `avatar show\|set\|reset [--moods]\|init\|sync BOT` | place images in the picture folder and the Hermes `assets/`; a replaced non-generic image is kept as `*.bak-botcli-<ts>`; generic images (known by checksum) are simply replaced | backups |
+| `appearance BOT --prompt\|--example [--moods] [--set-avatar]` | local backend only; SFW prompt check + SFW suffix/negative prompt; writes new `<id>_sdlocal_*` files; mood images replace only generic ones (others go to `moods/_sdlocal/<ts>/`) | delete the new files |
+| `matrix avatar BOT [FILE]` | only from the owner's terminal: `bot-matrix-avatar` reads the three `MATRIX_*` keys from that bot's `.env`, uploads, sets `avatar_url`; never prints the token | set another avatar |
 | `doctor [BOT]`, `apply [BOT]`, `orphans [list\|archive P]` | drift checks / re-apply registry to profile config / archive unregistered profiles (move) | backups / `restore` |
 | `migrate [--dry-run\|--write]` | adopt existing Hermes profiles that have a `config.yaml` (legacy ids) | delete the written entries |
 | `export`, `import` | section 7 | import keeps a backup of each replaced entry |
@@ -112,7 +116,39 @@ directory, `mv` over the original, keep the original mode. Each mutating command
 * Sandbox and desktop: on for every bot. Desktop autostart: off for new bots (on for adopted ones that
   were already started at login).
 * Matrix: off unless `--matrix` or `bot matrix add`.
-* Template: `host.toml template_bot` (config and skills are cloned; identity files are always fresh).
+* Template: the built-in clean Hermes template (`template_bot = "builtin"`, or `"builtin:NAME"` for a
+  local copy). Cloning another bot is opt-in with `--from` and copies only `config.yaml` + `skills/`.
+  A `template_bot` that names a bot (the v0.1 behaviour) is ignored with a warning.
+* Persona: role `assistant`, personality `warm`, presence `neutral` unless given.
+* Avatar: the generic set for the bot's presence until `bot avatar set` or `bot appearance --set-avatar`.
+
+## 6a. Templates, library, avatars, appearance
+
+* Template dir: `config.yaml.tmpl`, `profile.yaml.tmpl`, `SOUL.md.tmpl`, `USER.md.tmpl`, `MEMORY.md.tmpl`,
+  `.env.example` (keys only), `skills/`, `TEMPLATE.toml`. Placeholders: `{{NAME}} {{ID}} {{NAME_Q}}
+  {{DESCRIPTION_Q}} {{COLOR_Q}} {{SHAPE}} {{MODEL_BASE_URL}} {{MODEL_NAME}} {{CONTEXT_LENGTH}} {{WRAPPER}}
+  {{CWD}} {{CDP_URL}} {{IMAGE_BASE_URL}} {{IMAGE_MODEL}} {{ROLE}} {{PERSONALITY}} {{PRESENCE}} {{PRONOUNS}}`.
+  Values come from `host.toml [model]`, `[image]`, the registry entry and the library.
+* Library entry: Markdown with a small front matter (`title`, `summary`; presence adds `pronouns`,
+  `avatar`, `appearance`). Search order: `~/.config/bots/library` then the built-in `library/`. This
+  is the shape a future shared repository of roles/personalities/appearances will use.
+* Registry keys added: `template`, `[persona] role personality presence`, `ui.avatar`
+  (`generic:<presence>` | `custom`), `ui.appearance_prompt`, `ui.appearance_seed`.
+* Image backend discovery: `host.toml [image] url` → the first registered bot's
+  `image_gen.openai.base_url` → `http://127.0.0.1:7860/v1`. Kinds: `openai` (POST
+  `/images/generations`, negative prompt and seed passed in an `<sd_cpp_extra_args>` block) and
+  `comfyui` (POST `/prompt` with the owner's workflow file, poll `/history`, fetch `/view`).
+  bot-cli never starts, stops or restarts a backend.
+
+### What syncs where
+
+| Target | v0.2 | Later |
+|---|---|---|
+| Picture folder `~/Pictures/<character>/avatar.*`, `moods/<mood>.png` | written by `create`, `avatar`, `appearance` | |
+| Hermes `assets/avatar.png`, `assets/portrait.jpg` | written (a converter such as ImageMagick fills the other format when present) | |
+| Portrait/mood scripts | read the same folder layout; registry ids can be added to their bot list | per-bot mood vocabularies from the library |
+| Matrix avatar and display name | `bot matrix avatar` (owner runs it); display name via the login helper | pushed by the central manager |
+| Central manager | registry keys travel with export/import; images do not | image bundles in the archive/export format |
 
 ## 7. Central management and sync interface
 
@@ -158,4 +194,6 @@ data and keeps a copy on each endpoint. bot-cli stays the endpoint agent.
 * Matrix helpers and room config from the registry, so new ids can join.
 * Mood and portrait scripts from the registry (persona table per bot).
 * `bot migrate-ids --apply`, `bot sync pull|push`, `bot move`.
+* A shared library repository (roles, personalities, presences, appearance presets) pulled into
+  `~/.config/bots/library`; per-presence/per-role generic avatar variants; per-bot mood vocabularies.
 * Per-bot browser-activity indicator inside `bot waybar`.

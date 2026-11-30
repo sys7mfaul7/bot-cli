@@ -5,10 +5,25 @@ role = "runner"
 bots_root = "~/bots"
 hermes_home = "~/.hermes"
 pictures = "~/Pictures"
-template_bot = ""
+template_bot = "builtin"          # built-in clean Hermes template; "builtin:NAME" for a local copy (bot template init NAME)
 id_prefix = "bot-"
 waybar_signal = 15
 llm_signal = 14
+
+# filled into new bots' config.yaml
+[model]
+base_url = "http://127.0.0.1:8080/v1"   # your local OpenAI-compatible LLM server or router
+name = "local"
+context_length = 32768
+
+# bot appearance: LOCAL backend only (loopback; LAN needs allow_lan = true)
+[image]
+kind = "openai"                     # openai (sd-server / stable-diffusion.cpp style /v1/images/generations) | comfyui
+url = ""                            # empty: discovered from a bot's config.yaml image_gen, else http://127.0.0.1:7860/v1
+model = ""
+allow_lan = false
+# comfy_workflow = "~/.config/bots/comfyui-workflow.json"   # for kind = "comfyui"; see examples/
+# start_hint = "sd-serve"           # printed when the backend is down (bot-cli never starts it)
 
 [ports]
 vnc_min = 5910
@@ -23,6 +38,7 @@ desktop = "bot-desktop"
 access = "bot-access"
 sandbox_exec = "bot-sandbox-exec"
 matrix_login = "bot-matrix-login"
+matrix_avatar = "bot-matrix-avatar"
 terminal = "foot"
 
 [matrix]

@@ -24,12 +24,13 @@ deps() {
   local opt=("hermes:Hermes agent CLI (bot create/provision)" "bemenu:bot menu" "foot:terminal for bot menu actions"
              "bot-desktop:per-bot headless desktop helper" "bot-access:sandbox/full-access helper"
              "bot-sandbox-exec:sandbox command wrapper" "bot-matrix-login:Matrix login helper (optional)"
-             "python3:needed by the sandbox/panel helpers, not by bot itself" "waybar:status bar module")
+             "python3:needed by the sandbox/panel helpers and bot-matrix-avatar, not by bot itself"
+             "curl:bot appearance (talks to the local image backend)" "waybar:status bar module")
   for c in "${opt[@]}"; do command -v "${c%%:*}" >/dev/null 2>&1 || [ -x "$BIN/${c%%:*}" ] && say "  ok    ${c%%:*}" || say "  warn  ${c%%:*} not found: ${c#*:}"; done
   [ -d /gnu/store ] && say "  note  Guix system: install missing packages yourself (bot-cli never runs guix or sudo)"
   return $miss
 }
-files() { (cd "$SRC" && find bin templates examples integrations -type f ! -name '*.orig' 2>/dev/null; echo install.sh; echo README.md; echo DESIGN.md; echo LICENSE; echo VERSION) | sort -u; }
+files() { (cd "$SRC" && find bin templates examples integrations library avatars -type f ! -name '*.orig' 2>/dev/null; echo install.sh; echo README.md; echo DESIGN.md; echo LICENSE; echo VERSION) | sort -u; }
 
 install_files() {
   say "installing into $DEST"
@@ -40,14 +41,17 @@ install_files() {
     if [ $DRY = 1 ]; then echo "  [dry-run] copy $f"; else
       local tmp; tmp=$(mktemp "$DEST/$(dirname "$f")/.tmp.XXXXXX") && cp "$SRC/$f" "$tmp" && chmod "$(stat -c %a "$SRC/$f")" "$tmp" && mv -f "$tmp" "$DEST/$f"; fi
   done
-  run chmod 755 "$DEST/bin/bot"
-  local link="$BIN/bot" target="$DEST/bin/bot"
-  if [ -L "$link" ] && [ "$(readlink -f "$link")" = "$(readlink -f "$target")" ]; then say "  ok    $link -> $target"
-  elif [ -e "$link" ] || [ -L "$link" ]; then
-    if grep -q 'bot-cli' "$link" 2>/dev/null; then run mv "$link" "$link.bak-botcli-$TS"; run ln -s "$target" "$link"; say "  relinked $link (old: $link.bak-botcli-$TS)"
-    else say "  FAIL  $link exists and is not bot-cli; not touching it"; return 1; fi
-  else run ln -s "$target" "$link"; say "  linked $link -> $target"; fi
-  [ $DRY = 1 ] || { files | sed "s|^|$DEST/|" >"$MAN"; echo "$link" >>"$MAN"; }
+  run chmod 755 "$DEST/bin/bot" "$DEST/bin/bot-matrix-avatar"
+  local links=() n
+  for n in bot bot-matrix-avatar; do
+    local link="$BIN/$n" target="$DEST/bin/$n"
+    if [ -L "$link" ] && [ "$(readlink -f "$link")" = "$(readlink -f "$target")" ]; then say "  ok    $link -> $target"; links+=("$link")
+    elif [ -e "$link" ] || [ -L "$link" ]; then
+      if grep -q 'bot-cli' "$link" 2>/dev/null; then run mv "$link" "$link.bak-botcli-$TS"; run ln -s "$target" "$link"; say "  relinked $link (old: $link.bak-botcli-$TS)"; links+=("$link")
+      else say "  FAIL  $link exists and is not bot-cli; not touching it"; [ $n = bot ] && return 1; fi
+    else run ln -s "$target" "$link"; say "  linked $link -> $target"; links+=("$link"); fi
+  done
+  [ $DRY = 1 ] || { files | sed "s|^|$DEST/|" >"$MAN"; printf '%s\n' "${links[@]}" >>"$MAN"; }
   if [ ! -f "$CFG/host.toml" ]; then
     say "  creating $CFG/host.toml (edit it for this host; it is never committed)"
     if [ $DRY = 0 ]; then mkdir -p "$CFG/bots.d"; chmod 700 "$CFG" "$CFG/bots.d"

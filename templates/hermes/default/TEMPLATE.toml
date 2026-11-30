@@ -1,0 +1,3 @@
+# bot-cli Hermes template metadata
+name = "default"
+description = "Clean local-model bot: sandboxed shell, own desktop browser, local images, manual approvals"
