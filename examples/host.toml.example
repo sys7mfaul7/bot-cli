@@ -12,7 +12,7 @@ llm_signal = 14
 
 # filled into new bots' config.yaml
 [model]
-base_url = "http://127.0.0.1:8080/v1"   # your local OpenAI-compatible LLM server or router
+base_url = "http://127.0.0.1:8095/v1"   # local llm-router (OpenAI-compatible); override per module below or with --endpoint
 name = "local"
 context_length = 32768
 
@@ -54,13 +54,23 @@ base_url = "http://127.0.0.1:8000"
 # Name of your own (user) peer in Honcho; the bot's peer and workspace are its id.
 user_peer = "owner"
 
+# Optional per-module overrides (chat already uses [model] above). Empty = built-in
+# (chat/reasoning/vision/embeddings = llm-router :8095/v1; voice = Kokoro :8880; hearing = whisper :8092; image = sd-server :7860).
+# [reasoning]
+# url = "http://127.0.0.1:8095/v1"
+# model = "local"
+# [embeddings]
+# url = "http://127.0.0.1:8095/v1"
+# model = "local"
+
 [voice]
 tts_url = "http://127.0.0.1:8880/v1"
 tts_model = "kokoro"
 # Speech-to-text command (uses whisper-server on :8092 when it is up); empty or missing = no STT.
 stt_command = "~/.local/bin/whisper-stt"
+# stt_url = "http://127.0.0.1:8092/v1"
 language = "en"
 
 [vision]
-url = "http://127.0.0.1:8091/v1"
-model = "qwen3-vl-8b"
+url = "http://127.0.0.1:8095/v1"   # llm-router (multimodal). A dedicated VL server: e.g. http://127.0.0.1:8091/v1
+model = "local"

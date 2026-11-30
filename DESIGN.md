@@ -227,6 +227,27 @@ These ship in the app library. A host install copies them with the rest of `libr
 host-local `~/.config/bots/library` roles. Specialized optional skills (for example official security
 skills) stay on demand: the bot asks, the owner runs `bot skills BOT add SKILL`.
 
+## 6e. Model endpoints and llm-router (0.5.1)
+
+Built-in URLs for new bots (overridable per module; precedence CLI `--endpoint` / `bot endpoints set`
+> `defaults.toml` (`endpoint_chat`, `endpoint_vision`, … or `[endpoints.chat]`) > template
+`[endpoints.chat]` > `host.toml` `[model]`/`[vision]`/`[voice]`/`[image]`/`[reasoning]`/`[embeddings]`
+> built-in):
+
+| module | Hermes keys | built-in URL | built-in model |
+|---|---|---|---|
+| chat | `model.base_url` / `model.default` | `http://127.0.0.1:8095/v1` (llm-router) | local |
+| reasoning | registry `endpoints.reasoning` (router classifies task traffic on the chat URL) | same as chat | local |
+| vision | `auxiliary.vision.base_url` / `model` (when the vision feature is on) | same router | local |
+| embeddings | registry `endpoints.embeddings` | same as chat | local |
+| voice | `tts.openai.base_url` / `model` (when voice is on) | `http://127.0.0.1:8880/v1` | kokoro |
+| hearing | STT remains the whisper command; URL recorded for show/set | `http://127.0.0.1:8092/v1` | whisper |
+| image | `image_gen` + `providers.local-images` | `http://127.0.0.1:7860/v1` (sd-server; ComfyUI via `[image] kind`) | default |
+
+`bot endpoints BOT [show]`, `bot endpoints BOT set MODULE URL[,model=NAME]`. Legacy bots are
+read-only. `model_base_url` remains an alias for the chat URL. Code default for `[model] base_url`
+is the router, not `:8080`.
+
 ## 7. Central management and sync interface
 
 Goal: a separate management service (for example a VM that later also hosts the sandboxes) owns the

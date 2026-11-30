@@ -316,13 +316,13 @@ qc="$ip/config.yaml"
 chk "template features: honcho memory + per-bot honcho.json" 'grep -q "^  provider: .honcho." "$qc" && grep -q "\"workspace\": \"$iid\"" "$ip/honcho.json" && grep -q "\"aiPeer\": \"$iid\"" "$ip/honcho.json" && grep -q "\"peerName\": \"owner\"" "$ip/honcho.json" && [ "$(stat -c %a "$ip/honcho.json")" = 600 ]'
 chk "template features: Kokoro voice by presence" 'grep -q "^tts:" "$qc" && grep -q "voice: af_sky" "$qc" && grep -q "base_url: http://127.0.0.1:8880/v1" "$qc" && grep -q "^  auto_tts: true" "$qc"'
 chk "no whisper-stt here -> no stt block" '! grep -q "^stt:" "$qc"'
-chk "template features: Qwen3-VL vision" 'grep -q "^auxiliary:" "$qc" && grep -q "model: qwen3-vl-8b" "$qc" && grep -q "base_url: http://127.0.0.1:8091/v1" "$qc"'
+chk "template features: vision at llm-router" 'grep -q "^auxiliary:" "$qc" && grep -q "base_url: http://127.0.0.1:8095/v1" "$qc" && grep -q "^  vision:" "$qc"'
 chk "registry features" '[ "$("$B" show "$iid" features.honcho)" = true ] && [ "$("$B" show "$iid" features.voice)" = af_sky ]'
 printf '#!/bin/sh\necho text\n' >"$HOME/.local/bin/whisper-stt"; chmod +x "$HOME/.local/bin/whisper-stt"
 "$B" create Romeo --no-honcho --voice am_adam --no-vision >/dev/null 2>&1; rid=$("$B" resolve romeo); rc="$HOME/.hermes/profiles/$rid/config.yaml"
 chk "CLI flags win: no honcho, voice am_adam + stt, no vision" '! grep -q "provider: .honcho" "$rc" && [ ! -e "$HOME/.hermes/profiles/$rid/honcho.json" ] && grep -q "voice: am_adam" "$rc" && grep -q "command: $HOME/.local/bin/whisper-stt {input_path} {language}" "$rc" && ! grep -q "^auxiliary:" "$rc"'
 "$B" features "$rid" --honcho --no-voice --vision >/dev/null 2>&1
-chk "bot features toggles (backed up)" 'grep -q "provider: .honcho" "$rc" && ! grep -q "^tts:\|^voice:\|^stt:" "$rc" && grep -q "qwen3-vl-8b" "$rc" && ls "$rc".bak-botcli-* >/dev/null 2>&1 && [ "$("$B" show "$rid" features.voice)" = "" ]'
+chk "bot features toggles (backed up)" 'grep -q "provider: .honcho" "$rc" && ! grep -q "^tts:\|^voice:\|^stt:" "$rc" && grep -q "^auxiliary:" "$rc" && ls "$rc".bak-botcli-* >/dev/null 2>&1 && [ "$("$B" show "$rid" features.voice)" = "" ]'
 "$B" features "$rid" --no-vision >/dev/null 2>&1
 chk "features: vision off removes only the vision block" '! grep -q "qwen3-vl" "$rc" && grep -q "^model:" "$rc"'
 chk "features refused on legacy" '! "$B" features alpha --honcho >/dev/null 2>&1 && "$B" features alpha | grep -q legacy'
@@ -333,7 +333,7 @@ chk "defaults set validates" '! "$B" defaults set role astronaut >/dev/null 2>&1
 "$B" create Sierra >/dev/null 2>&1; sid=$("$B" resolve sierra); sc="$HOME/.hermes/profiles/$sid/config.yaml"
 chk "defaults apply (role writer, no vision, voice bf_emma)" '[ "$("$B" show "$sid" persona.role)" = writer ] && ! grep -q "^auxiliary:" "$sc" && grep -q "voice: bf_emma" "$sc"'
 "$B" create Tango --vision --role tutor >/dev/null 2>&1; tid=$("$B" resolve tango)
-chk "CLI beats defaults" '[ "$("$B" show "$tid" persona.role)" = tutor ] && grep -q "qwen3-vl-8b" "$HOME/.hermes/profiles/$tid/config.yaml"'
+chk "CLI beats defaults" '[ "$("$B" show "$tid" persona.role)" = tutor ] && grep -q "base_url: http://127.0.0.1:8095/v1" "$HOME/.hermes/profiles/$tid/config.yaml"'
 ec="$HOME/.hermes/profiles/$nid/config.yaml"; e0=$(sha256sum <"$ec")
 "$B" create Echo >/dev/null 2>&1
 chk "finishing an older/cloned bot leaves its voice/vision config alone" '[ "$(sha256sum <"$ec")" = "$e0" ]'
@@ -352,5 +352,36 @@ chk "software-engineer SOUL carries the role blurb" 'grep -q "You are a software
 vid=$("$B" resolve victor)
 chk "qa-doc-editor bot gets dogfood and doc skills" '"$B" skills "$vid" list | grep -q "/dogfood$" && "$B" skills "$vid" list | grep -q "/humanizer$" && "$B" skills "$vid" list | grep -q "/docx$" && ! "$B" skills "$vid" list | grep -q "/github$"'
 chk "create refuses unknown role still" '! "$B" create Whiskey --role penetration-tester >/dev/null 2>&1'
+
+# ---- 0.5.1: llm-router endpoints and per-module overrides
+# Appearance tests may have rewritten host.toml [image] to a stub ComfyUI URL.
+awk '
+  /^\[image\]/ {s=1; print; next}
+  s && /^\[/ {s=0}
+  s && /^url = / {print "url = \"\""; next}
+  s && /^kind = / {print "kind = \"openai\""; next}
+  {print}
+' "$HOME/.config/bots/host.toml" >"$HOME/.config/bots/host.toml.tmp" && mv "$HOME/.config/bots/host.toml.tmp" "$HOME/.config/bots/host.toml"
+chk "defaults show lists llm-router chat endpoint" '"$B" defaults show | grep -A1 "^  chat " | grep -q "http://127.0.0.1:8095/v1"'
+chk "code default chat is the llm-router (not :8080)" '! "$B" defaults show | grep -q "127.0.0.1:8080"'
+"$B" create "Xray" --no-honcho --no-voice --no-vision >/dev/null 2>&1 || no "xray create exit"
+xid=$("$B" resolve xray); xc="$HOME/.hermes/profiles/$xid/config.yaml"
+chk "new bot chat URL is llm-router :8095" 'grep -q "base_url: http://127.0.0.1:8095/v1" "$xc" && grep -q "default: local" "$xc"'
+chk "new bot image URL is sd-server :7860" 'grep -q "base_url: http://127.0.0.1:7860/v1" "$xc"'
+chk "endpoints show lists chat and image" '"$B" endpoints "$xid" show | grep -q "chat .*8095/v1" && "$B" endpoints "$xid" show | grep -q "image .*7860/v1"'
+"$B" create "Yankee" --vision --no-voice --no-honcho --endpoint vision=http://127.0.0.1:8091/v1,model=qwen3-vl-8b >/dev/null 2>&1 || no "yankee create exit"
+yid=$("$B" resolve yankee); yc="$HOME/.hermes/profiles/$yid/config.yaml"
+chk "CLI --endpoint vision wins over built-in router" 'grep -q "model: qwen3-vl-8b" "$yc" && grep -q "base_url: http://127.0.0.1:8091/v1" "$yc" && grep -q "base_url: http://127.0.0.1:8095/v1" "$yc"'
+"$B" defaults set endpoint_image http://127.0.0.1:8188 >/dev/null
+"$B" defaults set endpoint_image_model flux >/dev/null
+"$B" create "Zulu" --no-honcho --no-voice --no-vision >/dev/null 2>&1 || no "zulu create exit"
+zid=$("$B" resolve zulu)
+chk "defaults endpoint_image applies on create" 'grep -q "base_url: http://127.0.0.1:8188" "$HOME/.hermes/profiles/$zid/config.yaml" && grep -q "model: flux" "$HOME/.hermes/profiles/$zid/config.yaml"'
+chk "endpoints set updates image and backs up" '"$B" endpoints "$xid" set image http://127.0.0.1:7861/v1,model=sd >/dev/null && grep -q "base_url: http://127.0.0.1:7861/v1" "$xc" && grep -q "model: sd" "$xc" && ls "$xc".bak-botcli-* >/dev/null'
+chk "endpoints set chat updates model.base_url" '"$B" endpoints "$xid" set chat http://127.0.0.1:8095/v1,model=local >/dev/null && grep -q "base_url: http://127.0.0.1:8095/v1" "$xc"'
+chk "endpoints set refused on legacy" '! "$B" endpoints alpha set chat http://127.0.0.1:8095/v1 >/dev/null 2>&1'
+chk "endpoints show on legacy is read-only" '"$B" endpoints alpha show | grep -q "legacy"'
+chk "unknown endpoint module refused" '! "$B" create "Nope" --endpoint toaster=http://127.0.0.1:9/v1 >/dev/null 2>&1'
+chk "model_base_url remains a chat alias" '"$B" defaults set model_base_url http://127.0.0.1:8095/v1 >/dev/null && "$B" defaults show | grep -q "8095/v1"'
 
 exit $fail

@@ -13,4 +13,8 @@ vision = true            # Qwen3-VL vision (host.toml [vision])
 autostart = false        # desktop autostart (ai-up)
 mood = false
 matrix = false           # `bot matrix add` right after create (asks for the password in your terminal)
-model_base_url = ""      # empty = host.toml [model] base_url
+model_base_url = ""      # empty = host.toml [model] base_url (alias for endpoint_chat)
+# Per-module endpoint overrides (also: --endpoint MODULE=URL[,model=NAME], or bot endpoints BOT set):
+# endpoint_chat / endpoint_reasoning / endpoint_vision / endpoint_hearing / endpoint_voice /
+# endpoint_image / endpoint_embeddings, plus endpoint_*_model. Empty = template / host / built-in.
+# Built-in model slots (chat, reasoning, vision, embeddings) are http://127.0.0.1:8095/v1 (llm-router).

@@ -127,7 +127,7 @@ New bots are wired to the host's local services the way the older bots are:
   No keys are written; a local Honcho needs none.
 * **Voice**: Kokoro TTS (`[voice] tts_url`, default `:8880`) with a voice picked by presence or set
   explicitly, plus whisper speech-to-text when `~/.local/bin/whisper-stt` exists.
-* **Vision**: `auxiliary.vision` pointed at Qwen3-VL (`[vision] url`, default `:8091`).
+* **Vision**: `auxiliary.vision` (default: llm-router `:8095`; override with `[vision]`, `--endpoint vision=...`, or a dedicated VL server on `:8091`).
 
 Toggle per bot with `bot create NAME --honcho|--no-honcho --voice VOICE|--no-voice --vision|--no-vision`,
 later with `bot features BOT [same flags]` (config backed up first; legacy bots are refused).
@@ -149,6 +149,25 @@ bot defaults edit
 
 Five more library roles, each with a small skill list on top of the template baseline (browser, computer
 use, terminal, files, and the skills-on-demand rule). Skill names are Hermes bundled skills.
+
+## Endpoints (0.5.1)
+
+New bots point their **model** endpoints at the local llm-router, `http://127.0.0.1:8095/v1`
+(chat, reasoning, vision, embeddings; model `local`). Voice stays Kokoro on `:8880`, hearing/STT on
+the whisper command (`:8092` when that server is up), and image gen on sd-server/ComfyUI (`:7860` by
+default). Each module can be overridden, with the same precedence as other create defaults:
+CLI > `defaults.toml` > template > `host.toml` > built-in.
+
+```
+bot create "Ada" --endpoint vision=http://127.0.0.1:8091/v1,model=qwen3-vl-8b
+bot defaults set endpoint_image http://127.0.0.1:8188
+bot endpoints ada show
+bot endpoints ada set voice http://127.0.0.1:8880/v1,model=kokoro
+```
+
+`bot endpoints set` is refused on legacy bots. Existing non-legacy bots are left alone until you run
+it (or `bot create` finishing + `--endpoint`). `model_base_url` is still accepted as an alias for
+the chat URL.
 
 ## Front-ends
 

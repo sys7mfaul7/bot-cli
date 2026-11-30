@@ -59,7 +59,7 @@ load_host() {
   H=()
   H[host]="$(host_detect)"; H[home]="$HOME"; H[bots_root]="$HOME/bots"; H[hermes_home]="$HOME/.hermes"
   H[pictures]="$HOME/Pictures"; H[template_bot]="builtin"; H[waybar_signal]=15; H[llm_signal]=14
-  H[model.base_url]="http://127.0.0.1:8080/v1"; H[model.name]="local"; H[model.context_length]=32768
+  H[model.base_url]="http://127.0.0.1:8095/v1"; H[model.name]="local"; H[model.context_length]=32768
   H[image.kind]="openai"; H[image.url]=""; H[image.model]=""; H[image.allow_lan]=false; H[image.timeout]=900
   H[cmd.matrix_avatar]="bot-matrix-avatar"; H[cmd.herdr]="herdr"; H[herdr.session]=""; H[herdr.default_workspace]="bots"
   H[ports.vnc_min]=5910; H[ports.vnc_max]=5949; H[ports.cdp_min]=9333; H[ports.cdp_max]=9372
@@ -581,9 +581,13 @@ seed_profile() { # uses R ; TEMPLATE_DIR FROM_BOT SOUL_FILE : write the profile 
   local pr pe ro rf pf; pr=${R[persona.presence]:-neutral}
   rf=$(lib_file roles "${R[persona.role]:-assistant}") || rf=""; pf=$(lib_file personalities "${R[persona.personality]:-warm}") || pf=""; pe=$(lib_file presence "$pr") || pe=""
   img_backend
+  local chat_url chat_model img_url img_model
+  chat_url=$(ep_url chat "$tdir"); chat_model=$(ep_model chat "$tdir")
+  img_url=$(ep_url image "$tdir"); img_model=$(ep_model image "$tdir")
+  [ -n "$img_url" ] && IMG_URL=$img_url; [ -n "$img_model" ] && IMG_MODEL=$img_model
   V=([NAME]=${R[name]} [ID]=$id [NAME_Q]=$(yq "${R[name]}") [DESCRIPTION_Q]=$(yq "${R[description]:-${R[name]} - local Hermes bot}")
      [SHAPE]=${R[ui.shape]:-cloud} [COLOR_Q]=$(yq "${R[ui.color]}")
-     [MODEL_BASE_URL]=${H[model.base_url]} [MODEL_NAME]=${H[model.name]} [CONTEXT_LENGTH]=${H[model.context_length]}
+     [MODEL_BASE_URL]=$chat_url [MODEL_NAME]=${chat_model:-${H[model.name]}} [CONTEXT_LENGTH]=${H[model.context_length]}
      [WRAPPER]="$BIN/${H[cmd.sandbox_exec]} $id" [CWD]="$(sbdir "$id")/workspace" [CDP_URL]="http://127.0.0.1:${R[desktop.cdp]:-9333}"
      [IMAGE_BASE_URL]=$IMG_URL [IMAGE_MODEL]=$IMG_MODEL
      [ROLE]=$([ -n "$rf" ] && lib_body "$rf" || echo "(Describe what ${R[name]} is for; starters: bot library list roles)")
@@ -616,6 +620,7 @@ cmd_create() {
     --template) tname=$2; shift;; --no-template) notpl=1;; --description) desc=$2; shift;;
     --matrix) matrix=1;; --no-matrix) matrix=0;; --start-desktop) start=1;; --soul) soul=$2; shift;;
     --role) role=$2; shift;; --personality) pers=$2; shift;; --presence) pres=$2; shift;; --avatar) avatar=$2; shift;; --all-skills) allsk=1;;
+    --endpoint) ep_parse "${2:-}"; shift;;
     -*) die "create: unknown option $1";; *) [ -z "$name" ] && name=$1 || die "create: extra argument $1";; esac; shift; done
   [ -n "$name" ] || die "usage: bot create NAME [--role R] [--personality P] [--presence X] [--template T|--from BOT] [--group G] [--avatar FILE] [--matrix] (see: bot library list)"
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,31}$ ]] || die "name: letters, digits, space . _ - (max 32)"
@@ -636,7 +641,7 @@ cmd_create() {
   local tdir; tdir=$(tpl_path "$tname") || die "no Hermes template '$tname' (bot template list)"
   role=$(pick role "$role" "$tdir"); pers=$(pick personality "$pers" "$tdir"); pres=$(pick presence "$pres" "$tdir"); group=$(pick group "$group" "$tdir")
   [ -n "$matrix" ] || { truthy "$(pick matrix "" "$tdir")" && matrix=1 || matrix=0; }
-  local mbu; mbu=$(pick model_base_url "" "$tdir"); H[model.base_url]=$mbu
+  local mbu; mbu=$(ep_url chat "$tdir"); H[model.base_url]=$mbu
   lib_file roles "$role" >/dev/null || die "unknown role '$role' (bot library list roles)"
   lib_file personalities "$pers" >/dev/null || die "unknown personality '$pers' (bot library list personalities)"
   lib_file presence "$pres" >/dev/null || die "unknown presence '$pres' (bot library list presence)"
@@ -796,8 +801,163 @@ cmd_edit() {
   else info "saved (backup: ${b:-none})"; [ "$what" = registry ] && { toml_flat "$f" >/dev/null && load_rec "$BID" && info "registry ok"; refresh_bars; }; txn_log edit "$BID $what"; fi
 }
 skills_dir() { printf '%s/skills' "$(pdir "$1")"; }
+# ---------------------------------------------------------------- endpoints: llm-router + per-module overrides
+# Modules: chat, reasoning, vision, hearing (STT), voice (TTS), image, embeddings.
+# Precedence: --endpoint / bot endpoints set > defaults.toml > template > host.toml > built-in.
+# Built-in model endpoints (chat, reasoning, vision, embeddings) point at the local llm-router.
+EP_MODULES=(chat reasoning vision hearing voice image embeddings)
+EP_ROUTER="http://127.0.0.1:8095/v1"
+declare -A EP_CLI=()          # "chat.url" / "chat.model" / "image.kind" from --endpoint
+declare -A EP_BUILTIN_URL=([chat]="$EP_ROUTER" [reasoning]="$EP_ROUTER" [vision]="$EP_ROUTER"
+  [embeddings]="$EP_ROUTER" [voice]="http://127.0.0.1:8880/v1" [hearing]="http://127.0.0.1:8092/v1"
+  [image]="http://127.0.0.1:7860/v1")
+declare -A EP_BUILTIN_MODEL=([chat]=local [reasoning]=local [vision]=local [embeddings]=local
+  [voice]=kokoro [hearing]=whisper [image]=default)
+ep_canon() { case "${1:-}" in model) echo chat;; stt|asr) echo hearing;; tts) echo voice;; image_gen|img) echo image;; embedding) echo embeddings;; *) echo "${1:-}";; esac; }
+ep_ok() { case "$(ep_canon "$1")" in chat|reasoning|vision|hearing|voice|image|embeddings) return 0;; *) return 1;; esac; }
+ep_parse() { # SPEC: MODULE=URL[,model=NAME][,kind=KIND] -> EP_CLI
+  local spec=${1:-} m rest part url="" model="" kind=""
+  [[ "$spec" == *=* ]] || die "usage: --endpoint MODULE=URL[,model=NAME]   (modules: ${EP_MODULES[*]})"
+  m=$(ep_canon "${spec%%=*}"); rest=${spec#*=}
+  ep_ok "$m" || die "unknown endpoint module '${spec%%=*}' (chat, reasoning, vision, hearing, voice, image, embeddings)"
+  IFS=',' read -ra part <<<"$rest"
+  local p; for p in "${part[@]}"; do
+    p=${p#"${p%%[![:space:]]*}"}; p=${p%"${p##*[![:space:]]}"}
+    case "$p" in
+      model=*) model=${p#model=};;
+      kind=*) kind=${p#kind=};;
+      http://*|https://*) url=$p;;
+      *) die "endpoint $m: expected URL or model=... / kind=... (got: $p)";;
+    esac
+  done
+  [[ "$url" =~ ^https?:// ]] || die "endpoint $m: URL must be http(s)://..."
+  EP_CLI[$m.url]=$url
+  [ -n "$model" ] && EP_CLI[$m.model]=$model
+  [ -n "$kind" ] && EP_CLI[$m.kind]=$kind
+}
+ep_host_url() { case "$1" in
+  chat) printf '%s' "${H[model.base_url]:-}";;
+  reasoning) printf '%s' "${H[reasoning.url]:-${H[reasoning.base_url]:-}}";;
+  vision) printf '%s' "${H[vision.url]:-}";;
+  hearing) printf '%s' "${H[hearing.url]:-${H[voice.stt_url]:-}}";;
+  voice) printf '%s' "${H[voice.tts_url]:-}";;
+  image) printf '%s' "${H[image.url]:-}";;
+  embeddings) printf '%s' "${H[embeddings.url]:-${H[embeddings.base_url]:-}}";;
+esac; }
+ep_host_model() { case "$1" in
+  chat) printf '%s' "${H[model.name]:-}";;
+  reasoning) printf '%s' "${H[reasoning.model]:-}";;
+  vision) printf '%s' "${H[vision.model]:-}";;
+  hearing) printf '%s' "${H[hearing.model]:-${H[voice.stt_model]:-}}";;
+  voice) printf '%s' "${H[voice.tts_model]:-}";;
+  image) printf '%s' "${H[image.model]:-}";;
+  embeddings) printf '%s' "${H[embeddings.model]:-}";;
+esac; }
+ep_def() { # MODULE FIELD -> defaults.toml / host [defaults] value
+  local m=$1 f=$2 k
+  k="endpoint_${m}"; [ "$f" = model ] && k="endpoint_${m}_model"
+  [ -n "${D[$k]+x}" ] && [ -n "${D[$k]}" ] && { printf '%s' "${D[$k]}"; return 0; }
+  k="endpoints.$m.$f"; [ -n "${D[$k]+x}" ] && [ -n "${D[$k]}" ] && { printf '%s' "${D[$k]}"; return 0; }
+  [ "$m" = chat ] && [ "$f" = url ] && [ -n "${D[model_base_url]:-}" ] && { printf '%s' "${D[model_base_url]}"; return 0; }
+  return 1
+}
+ep_pick() { # MODULE FIELD [TDIR] [--src] -> value  (CLI > defaults > template > host.toml > built-in)
+  local m=$1 f=${2:-url} td=${3:-} srcflag=${4:-} v="" s="" inherit=0
+  m=$(ep_canon "$m")
+  if [ -n "${EP_CLI[$m.$f]:-}" ]; then v=${EP_CLI[$m.$f]}; s=cli
+  elif v=$(ep_def "$m" "$f"); then s=defaults
+  elif [ -n "$td" ] && v=$(tpl_field "$td" "endpoints.$m.$f") && [ -n "$v" ]; then s=template
+  elif [ -n "$td" ] && [ "$f" = url ] && v=$(tpl_field "$td" "endpoint_$m") && [ -n "$v" ]; then s=template
+  else
+    if [ "$f" = url ]; then v=$(ep_host_url "$m"); else v=$(ep_host_model "$m"); fi
+    if [ -n "$v" ]; then s=host.toml
+    else inherit=1; fi
+  fi
+  if [ $inherit = 1 ]; then
+    if [[ "$m" == reasoning || "$m" == embeddings ]] && [ -z "$v" ]; then
+      v=$(ep_pick chat "$f" "$td"); s=${s:-chat}; [ "$s" = chat ] && s="chat"
+    else
+      if [ "$f" = url ]; then v=${EP_BUILTIN_URL[$m]:-}; else v=${EP_BUILTIN_MODEL[$m]:-}; fi
+      s=built-in
+    fi
+  fi
+  [ "$srcflag" = --src ] && printf '%s\t%s\n' "$v" "$s" || printf '%s' "$v"
+}
+ep_url() { ep_pick "$1" url "${2:-}"; }
+ep_model() { ep_pick "$1" model "${2:-}"; }
+ep_kind() { # image kind only
+  local td=${1:-} v
+  [ -n "${EP_CLI[image.kind]:-}" ] && { printf '%s' "${EP_CLI[image.kind]}"; return 0; }
+  v=$(ep_def image kind) && { printf '%s' "$v"; return 0; }
+  [ -n "$td" ] && v=$(tpl_field "$td" "endpoints.image.kind") && [ -n "$v" ] && { printf '%s' "$v"; return 0; }
+  printf '%s' "${H[image.kind]:-openai}"
+}
+ep_apply_module() { # MODULE : write this module into $FEAT_CY (config.yaml); uses R / tdir
+  local m; m=$(ep_canon "$1"); local td; td=$(tpl_path "$(tpl_name_of)" 2>/dev/null) || td=""
+  local url model; url=$(ep_url "$m" "$td"); model=$(ep_model "$m" "$td")
+  case "$m" in
+    chat)
+      [ "$(yaml_get "$FEAT_CY" model base_url)" = "$url" ] || edit_file_with "$FEAT_CY" yaml_set model base_url "$url"
+      [ -z "$model" ] || [ "$(yaml_get "$FEAT_CY" model default)" = "$model" ] || edit_file_with "$FEAT_CY" yaml_set model default "$model"
+      R[model.base_url]=$url; [ -n "$model" ] && R[model.preset]=$model
+      info "  chat: $url${model:+ (model $model)}";;
+    vision)
+      if [ -z "${R[features.vision]+x}" ]; then :
+      elif truthy "${R[features.vision]:-false}"; then
+        cfg_block auxiliary vision <<Y
+  vision:
+    provider: custom
+    model: ${model:-local}
+    base_url: $url
+    timeout: 300
+    download_timeout: 30
+Y
+        info "  vision: ${model:-local} at $url"
+      elif grep -q '^auxiliary:' "$FEAT_CY"; then cfg_drop auxiliary vision; fi;;
+    voice)
+      if [ -z "${R[features.voice]+x}" ]; then :
+      elif [ -n "${R[features.voice]:-}" ] && [ "${R[features.voice]}" != off ]; then
+        local vo=${R[features.voice]}
+        cfg_block tts "" <<Y
+tts:
+  provider: openai
+  speed: 1.0
+  openai:
+    model: ${model:-kokoro}
+    voice: $vo
+    base_url: $url
+Y
+        info "  voice: ${model:-kokoro} $vo at $url"
+      fi;;
+    image)
+      local kind; kind=$(ep_kind "$td")
+      cfg_block providers local-images <<Y
+  local-images:
+    name: local-images
+    base_url: $url
+    api_key: not-needed
+Y
+      cfg_block image_gen "" <<Y
+image_gen:
+  provider: openai
+  model: ${model:-default}
+  openai:
+    base_url: $url
+    provider: local-images
+    model: ${model:-default}
+Y
+      info "  image: $kind $url${model:+ (model $model)}";;
+    hearing|reasoning|embeddings)
+      # Hermes has no first-class slot for reasoning/embeddings; hearing stays command-based unless a URL is forced.
+      # Persist the resolved URL on the registry so `bot endpoints show|set` can manage it.
+      R[endpoints.$m.url]=$url
+      [ -n "$model" ] && R[endpoints.$m.model]=$model
+      info "  $m: $url${model:+ (model $model)}  (registry; chat still uses the llm-router for reasoning traffic)";;
+  esac
+}
+
 # ---------------------------------------------------------------- defaults (CLI > defaults file > template > built-ins)
-DEFAULT_KEYS=(template role personality presence group honcho voice kokoro_voice vision autostart mood matrix model_base_url)
+DEFAULT_KEYS=(template role personality presence group honcho voice kokoro_voice vision autostart mood matrix model_base_url endpoint_chat endpoint_chat_model endpoint_reasoning endpoint_reasoning_model endpoint_vision endpoint_vision_model endpoint_hearing endpoint_hearing_model endpoint_voice endpoint_voice_model endpoint_image endpoint_image_model endpoint_embeddings endpoint_embeddings_model)
 declare -A D=()
 DEFF="$CFG/defaults.toml"
 load_defaults() { D=(); local k v
@@ -818,7 +978,15 @@ cmd_defaults() {
   case "$sub" in
     show) local td; td=$(tpl_path "$(pick template "" "")" 2>/dev/null) || td=""
         info "effective defaults for bot create (CLI > $DEFF > template > built-ins):"
-        local k vs; for k in "${DEFAULT_KEYS[@]}"; do vs=$(pick "$k" "" "$td" --src); printf '  %-15s %-28s (%s)\n' "$k" "${vs%%$'\t'*}" "${vs#*$'\t'}"; done;;
+        local k vs; for k in "${DEFAULT_KEYS[@]}"; do
+          [[ "$k" == endpoint_* ]] && continue
+          vs=$(pick "$k" "" "$td" --src); printf '  %-15s %-28s (%s)\n' "$k" "${vs%%$'\t'*}" "${vs#*$'\t'}"
+        done
+        info "  endpoints (CLI --endpoint > defaults > template > host.toml > built-in; model slots use llm-router :8095):"
+        local m vs; for m in "${EP_MODULES[@]}"; do
+          vs=$(ep_pick "$m" url "$td" --src); printf '  %-12s %-42s (%s)\n' "$m" "${vs%%$'\t'*}" "${vs#*$'\t'}"
+          vs=$(ep_pick "$m" model "$td" --src); printf '  %-12s model %-36s (%s)\n' "" "${vs%%$'\t'*}" "${vs#*$'\t'}"
+        done;;
     set) guard_mut; local k=${1:-} v=${2-}; [[ " ${DEFAULT_KEYS[*]} " == *" $k "* ]] || die "usage: bot defaults set KEY VALUE   (keys: ${DEFAULT_KEYS[*]})"
         case "$k" in honcho|vision|autostart|mood|matrix) case "$v" in true|false) ;; *) die "$k: true or false";; esac;;
           voice) case "$v" in true|false) ;; *) die "voice: true or false (the Kokoro voice name is kokoro_voice)";; esac;;
@@ -826,6 +994,8 @@ cmd_defaults() {
           presence) lib_file presence "$v" >/dev/null || die "unknown presence '$v'";; template) tpl_path "$v" >/dev/null || die "no template '$v'";;
           group) [[ "$v" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || die "group: lowercase letters/digits/-/_";;
           model_base_url) [[ "$v" =~ ^https?:// ]] || die "model_base_url: http(s)://...";;
+          endpoint_*_model) [[ "$v" =~ ^[A-Za-z0-9_.:/-]+$ ]] || die "$k: a model name";;
+          endpoint_*) [[ "$v" =~ ^https?:// ]] || die "$k: http(s)://...";;
           kokoro_voice) [[ "$v" =~ ^[a-z]{2}_[a-z0-9]+$ ]] || die "kokoro_voice looks like af_bella / am_michael";; esac
         local t; t=$(mktemp); { [ -f "$DEFF" ] && grep -v "^$k *=" "$DEFF" || printf '# bot-cli defaults for bot create (CLI flags win; then this file; then the template; then built-ins)\n'; } >"$t"
         case "$k" in honcho|voice|vision|autostart|mood|matrix) printf '%s = %s\n' "$k" "$v";; *) printf '%s = %s\n' "$k" "$(tq "$v")";; esac >>"$t"
@@ -888,14 +1058,16 @@ feat_apply() { # uses R : make config.yaml (and honcho.json) match R[features.*]
   local vo=${R[features.voice]:-}
   if [ -z "${R[features.voice]+x}" ]; then :
   elif [ -n "$vo" ] && [ "$vo" != off ]; then
+    local tdir; tdir=$(tpl_path "$(tpl_name_of)" 2>/dev/null) || tdir=""
+    local tts_url tts_model; tts_url=$(ep_url voice "$tdir"); tts_model=$(ep_model voice "$tdir")
     cfg_block tts "" <<Y
 tts:
   provider: openai
   speed: 1.0
   openai:
-    model: ${H[voice.tts_model]:-kokoro}
+    model: ${tts_model:-kokoro}
     voice: $vo
-    base_url: ${H[voice.tts_url]:-http://127.0.0.1:8880/v1}
+    base_url: $tts_url
 Y
     cfg_block voice "" <<Y
 voice:
@@ -915,20 +1087,22 @@ stt:
       timeout: 300
       language: ${H[voice.language]:-en}
 Y
-      info "  voice: Kokoro $vo (${H[voice.tts_url]:-http://127.0.0.1:8880/v1}), speech-to-text via $sc (whisper-server :8092 when up)"
-    else info "  voice: Kokoro $vo; no speech-to-text ($sc not found; host.toml [voice] stt_command)"; fi
+      info "  voice: Kokoro $vo ($tts_url), speech-to-text via $sc (hearing $(ep_url hearing "$tdir") when the command uses it)"
+    else info "  voice: Kokoro $vo at $tts_url; no speech-to-text ($sc not found; host.toml [voice] stt_command)"; fi
   else for s in tts voice stt; do grep -q "^$s:" "$FEAT_CY" && cfg_drop "$s"; done; fi
   if [ -z "${R[features.vision]+x}" ]; then :
   elif truthy "${R[features.vision]:-false}"; then
+    local vdir; vdir=$(tpl_path "$(tpl_name_of)" 2>/dev/null) || vdir=""
+    local vurl vmodel; vurl=$(ep_url vision "$vdir"); vmodel=$(ep_model vision "$vdir")
     cfg_block auxiliary vision <<Y
   vision:
     provider: custom
-    model: ${H[vision.model]:-qwen3-vl-8b}
-    base_url: ${H[vision.url]:-http://127.0.0.1:8091/v1}
+    model: ${vmodel:-local}
+    base_url: $vurl
     timeout: 300
     download_timeout: 30
 Y
-    info "  vision: ${H[vision.model]:-qwen3-vl-8b} at ${H[vision.url]:-http://127.0.0.1:8091/v1}"
+    info "  vision: ${vmodel:-local} at $vurl"
   elif grep -q '^auxiliary:' "$FEAT_CY"; then cfg_drop auxiliary vision; fi
   return 0; }
 feat_flags() { # parse --honcho/--no-honcho --voice V/--no-voice --vision/--no-vision into FH FV FVI ; returns args consumed via FEAT_SHIFT
@@ -1607,7 +1781,7 @@ waybar_signal = 15
 llm_signal = 14
 
 [model]
-base_url = "http://127.0.0.1:8080/v1"
+base_url = "http://127.0.0.1:8095/v1"
 name = "local"
 context_length = 32768
 
@@ -1781,6 +1955,66 @@ cmd_menu() {
 }
 
 # ---------------------------------------------------------------- help / main
+cmd_endpoints() { # BOT [show] | BOT set MODULE URL[,model=NAME]
+  local q=${1:-} sub=${2:-show}
+  [ -n "$q" ] || die "usage: bot endpoints BOT [show] | bot endpoints BOT set MODULE URL[,model=NAME]"
+  need_id_arg "$q"; must_rec "$q"; local id=$BID p cy
+  p=$(pdir "$id"); cy="$p/config.yaml"
+  case "$sub" in
+    show|"")
+      info "$id ($(disp)) endpoints:"
+      local m url model src
+      for m in "${EP_MODULES[@]}"; do
+        url=""; model=""; src="resolved"
+        case "$m" in
+          chat) url=$(yaml_get "$cy" model base_url 2>/dev/null); model=$(yaml_get "$cy" model default 2>/dev/null); [ -n "$url" ] && src=config.yaml;;
+          vision) url=$(yaml_path "$cy" auxiliary.vision.base_url); model=$(yaml_path "$cy" auxiliary.vision.model); [ -n "$url" ] && src=config.yaml;;
+          voice) url=$(yaml_path "$cy" tts.openai.base_url); model=$(yaml_path "$cy" tts.openai.model); [ -n "$url" ] && src=config.yaml;;
+          image) url=$(yaml_path "$cy" image_gen.openai.base_url); model=$(yaml_path "$cy" image_gen.openai.model); [ -n "$url" ] && src=config.yaml;;
+          hearing)
+            url=${R[endpoints.hearing.url]:-}; model=${R[endpoints.hearing.model]:-}
+            [ -n "$url" ] && src=registry
+            if grep -q '^stt:' "$cy" 2>/dev/null; then
+              local sc; sc=$(yaml_path "$cy" stt.providers.whispercpp.command)
+              src="config.yaml (command)"
+              [ -z "$url" ] && url=$(ep_url hearing "$(tpl_path "$(tpl_name_of)" 2>/dev/null)")
+              info "  $(printf '%-12s %-42s' hearing "${url:-off}")  $src${sc:+; $sc}"; continue
+            fi;;
+          reasoning|embeddings)
+            url=${R[endpoints.$m.url]:-}; model=${R[endpoints.$m.model]:-}
+            if [ -n "$url" ]; then src=registry
+            else url=$(yaml_get "$cy" model base_url 2>/dev/null); model=$(yaml_get "$cy" model default 2>/dev/null); src="same as chat (llm-router)"; fi;;
+        esac
+        if [ -z "$url" ]; then
+          local td; td=$(tpl_path "$(tpl_name_of)" 2>/dev/null) || td=""
+          url=$(ep_url "$m" "$td"); model=$(ep_model "$m" "$td"); src=resolved
+        fi
+        printf '  %-12s %-42s %s%s\n' "$m" "$url" "${model:+model $model  }" "($src)"
+      done
+      if is_legacy; then info "  (legacy: files are not managed; bot endpoints set is refused)"; fi
+      ;;
+    set)
+      guard_mut; legacy_guard "change model endpoints"
+      [ -f "$cy" ] || die "no config.yaml for $id"
+      local spec=${3:-} urlmore=${4:-}
+      [ -n "$spec" ] || die "usage: bot endpoints BOT set MODULE URL[,model=NAME]"
+      if [[ "$spec" != *=* ]] && [[ "${urlmore:-}" == http* ]]; then spec="$spec=$urlmore"
+      elif [[ "$spec" != *=* ]]; then die "usage: bot endpoints BOT set MODULE URL[,model=NAME]"; fi
+      EP_CLI=(); ep_parse "$spec"
+      local m; m=$(ep_canon "${spec%%=*}")
+      FEAT_CY=$cy
+      [ "$DRY" = 1 ] && info "[dry-run] would set $m -> ${EP_CLI[$m.url]}${EP_CLI[$m.model]:+ (model ${EP_CLI[$m.model]})}"
+      ep_apply_module "$m"
+      # keep a registry copy so show works for slots Hermes does not store
+      R[endpoints.$m.url]=${EP_CLI[$m.url]}
+      [ -n "${EP_CLI[$m.model]:-}" ] && R[endpoints.$m.model]=${EP_CLI[$m.model]}
+      save_rec
+      [ "$DRY" = 1 ] || txn_log endpoints "$id $m=${EP_CLI[$m.url]}"
+      ;;
+    *) die "usage: bot endpoints BOT [show] | bot endpoints BOT set MODULE URL[,model=NAME]";;
+  esac
+}
+
 usage() { cat <<EOF
 bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
 
@@ -1790,11 +2024,13 @@ bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
              [--template T | --from BOT | --no-template] [--avatar FILE] [--matrix|--no-matrix]
              [--start-desktop] [--soul FILE] [--description TEXT] [--id ID]
              [--honcho|--no-honcho] [--voice VOICE|--no-voice] [--vision|--no-vision]
+             [--endpoint MODULE=URL[,model=NAME]]   (repeatable; chat, reasoning, vision, hearing, voice, image, embeddings)
              [--all-skills]   an existing NAME is finished, not duplicated (missing profile/skills/label)
   bot adopt BOT|PROFILE... [--role R] [--name N]   keep a bot's files byte-for-byte; registry only
                                      (legacy = true, template = "legacy"; sha256 manifests before/after)
   bot manifest BOT [--out FILE] | verify BOT FILE  checksum manifest (volatile state excluded)
   bot defaults show | set KEY VALUE | edit     defaults for create (CLI > defaults.toml > template > built-ins)
+  bot endpoints BOT [show] | BOT set MODULE URL[,model=NAME]   (non-legacy; backups first)
   bot features BOT [--honcho|--no-honcho] [--voice VOICE|--no-voice] [--vision|--no-vision]
   bot label BOT                      Hermes display_name + name skin + launcher alias (create/rename do it)
   bot library list [roles|personalities|presence|examples|templates] | show KIND NAME
@@ -1844,7 +2080,7 @@ main() {
     migrate) cmd_migrate "$@";; migrate-ids) cmd_migrate_ids "$@";; export) cmd_export "$@";; import) cmd_import "$@";;
     library|lib) cmd_library "$@";; template|templates) cmd_template "$@";; avatar) cmd_avatar "$@";; appearance|look) cmd_appearance "$@";;
     mood) cmd_mood "$@";; herdr) cmd_herdr "$@";;
-    adopt) cmd_adopt "$@";; label) cmd_label "$@";; defaults) cmd_defaults "$@";; features) cmd_features "$@";; manifest) cmd_manifest "$@";; role|roles) cmd_role "$@";; rebase) cmd_rebase "$@";;
+    adopt) cmd_adopt "$@";; label) cmd_label "$@";; defaults) cmd_defaults "$@";; endpoints|endpoint) cmd_endpoints "$@";; features) cmd_features "$@";; manifest) cmd_manifest "$@";; role|roles) cmd_role "$@";; rebase) cmd_rebase "$@";;
     menu) cmd_menu;; waybar) cmd_waybar;; rows) cmd_rows;; services) cmd_services;; lock-all) cmd_lock_all;;
     version|--version) echo "bot $BOT_VERSION";; help|-h|--help) usage;;
     *) usage >&2; exit 2;;
