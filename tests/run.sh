@@ -338,4 +338,19 @@ ec="$HOME/.hermes/profiles/$nid/config.yaml"; e0=$(sha256sum <"$ec")
 "$B" create Echo >/dev/null 2>&1
 chk "finishing an older/cloned bot leaves its voice/vision config alone" '[ "$(sha256sum <"$ec")" = "$e0" ]'
 
+# ---- 0.5.1: additional built-in roles
+chk "builtin roles include the 0.5.1 set" 'l=$("$B" role list); echo "$l" | grep -q "pentester .*4 skills" && echo "$l" | grep -q "forensic-analyst .*6 skills" && echo "$l" | grep -q "vciso-compliance .*6 skills" && echo "$l" | grep -q "qa-doc-editor .*6 skills" && echo "$l" | grep -q "software-engineer .*6 skills"'
+chk "role titles match the display names" '"$B" role show pentester | grep -q "title: Penetration Tester" && "$B" role show forensic-analyst | grep -q "title: Forensic Analyst" && "$B" role show vciso-compliance | grep -q "title: vCISO, Compliance Auditor" && "$B" role show qa-doc-editor | grep -q "title: QA Analyst, Doc Editor" && "$B" role show software-engineer | grep -q "title: Software Engineer"'
+chk "pentester skills are the bundled four" '"$B" role show pentester | grep -q "codebase-inspection systematic-debugging requesting-code-review github"'
+chk "comma names are one role, not two" '! "$B" role list | grep -qE "  vciso |  compliance |  qa-analyst |  doc-editor "'
+"$B" create "Uniform" --role software-engineer --no-honcho --no-voice --no-vision >/dev/null 2>&1 || no "uniform create exit"
+uid=$("$B" resolve uniform)
+uwant="blocked-page-recovery codebase-inspection computer-use github hermes-agent requesting-code-review simplify-code systematic-debugging test-driven-development"
+chk "software-engineer bot gets baseline + role skills only" '[ "$("$B" skills "$uid" list | sed "s|.*/||" | sort | tr "\n" " " | sed "s/ $//")" = "$uwant" ]'
+chk "software-engineer SOUL carries the role blurb" 'grep -q "You are a software engineer" "$HOME/.hermes/profiles/$uid/SOUL.md" && grep -q "Skills on demand" "$HOME/.hermes/profiles/$uid/SOUL.md"'
+"$B" create "Victor" --role qa-doc-editor --no-honcho --no-voice --no-vision >/dev/null 2>&1 || no "victor create exit"
+vid=$("$B" resolve victor)
+chk "qa-doc-editor bot gets dogfood and doc skills" '"$B" skills "$vid" list | grep -q "/dogfood$" && "$B" skills "$vid" list | grep -q "/humanizer$" && "$B" skills "$vid" list | grep -q "/docx$" && ! "$B" skills "$vid" list | grep -q "/github$"'
+chk "create refuses unknown role still" '! "$B" create Whiskey --role penetration-tester >/dev/null 2>&1'
+
 exit $fail

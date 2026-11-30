@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.5.0"
+BOT_VERSION="0.5.1"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -1139,7 +1139,7 @@ cmd_role() {
   local sub=${1:-list}; shift || true
   case "$sub" in
     list|ls) local n f; for n in $(lib_names roles); do f=$(lib_file roles "$n")
-        printf '  %-14s %2s skills  %s%s\n' "$n" "$(role_skills "$n" | wc -l)" "$(lib_field "$f" summary)" "$([[ "$f" == "$CFG"/* ]] && echo "  (local)")"; done;;
+        printf '  %-18s %2s skills  %s%s\n' "$n" "$(role_skills "$n" | wc -l)" "$(lib_field "$f" summary)" "$([[ "$f" == "$CFG"/* ]] && echo "  (local)")"; done;;
     show) local n=${1:-}; local f; f=$(lib_file roles "$n") || die "no role '$n' (bot role list)"
         cat "$f"; info ""; info "skills ($(role_toml "$n" 2>/dev/null || echo "no $n.toml")): $(role_skills "$n" | tr '\n' ' ')"
         info "a new $n bot also gets the template baseline: $(tpl_skills "$(host_template 2>/dev/null || echo default)" | tr '\n' ' ')";;

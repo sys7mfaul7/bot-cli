@@ -210,6 +210,23 @@ Values mirror the legacy bots' configs (read as reference only; `.env` never rea
 (`[features]` too) > built-ins (model_base_url falls back to host.toml `[model]`). `bot defaults set` validates keys,
 library names and booleans and writes `defaults.toml` mode 600 with a backup.
 
+## 6d. Additional built-in roles (0.5.1)
+
+Built-in roles live in `library/roles/<id>.md` (SOUL/AGENTS blurb: `title`, `summary`, body) plus
+`<id>.toml` (`name`, `skills` on top of the template baseline). 0.5.1 adds:
+
+| id | title | skills (bundled Hermes names) |
+|---|---|---|
+| pentester | Penetration Tester | codebase-inspection, systematic-debugging, requesting-code-review, github |
+| forensic-analyst | Forensic Analyst | codebase-inspection, systematic-debugging, pdf, docx, xlsx, grounded-citations |
+| vciso-compliance | vCISO, Compliance Auditor | pdf, docx, powerpoint, grounded-citations, weekly-review-planning, document-to-action-items |
+| qa-doc-editor | QA Analyst, Doc Editor | dogfood, test-driven-development, requesting-code-review, humanizer, docx, pdf |
+| software-engineer | Software Engineer | codebase-inspection, github, systematic-debugging, test-driven-development, requesting-code-review, simplify-code |
+
+These ship in the app library. A host install copies them with the rest of `library/`; they are not
+host-local `~/.config/bots/library` roles. Specialized optional skills (for example official security
+skills) stay on demand: the bot asks, the owner runs `bot skills BOT add SKILL`.
+
 ## 7. Central management and sync interface
 
 Goal: a separate management service (for example a VM that later also hosts the sandboxes) owns the

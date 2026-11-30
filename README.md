@@ -95,7 +95,7 @@ bot menu                              # bemenu picker: chat, desktop, access, ed
   computer use and skills on (`platform_toolsets: cli: [hermes-cli]`; `bot doctor` warns if one is
   disabled). SOUL.md and the workspace `AGENTS.md` carry the rule for skills on demand: the bot names
   the skill and asks first; after a yes the owner runs `bot skills BOT add SKILL`.
-* **Roles.** `bot role list|show|create|export|import`: `create ops --from technician --add pdf
+* **Roles.** Built-in: `assistant`, `companion`, `researcher`, `technician`, `tutor`, `writer`, plus `pentester` (Penetration Tester), `forensic-analyst`, `vciso-compliance` (vCISO, Compliance Auditor), `qa-doc-editor` (QA Analyst, Doc Editor) and `software-engineer`. `bot role list|show|create|export|import`: `create ops --from technician --add pdf
   --remove github`, skill names are checked against the local Hermes install. A role travels as one
   Markdown file (`bot role export R --out r.role.md`).
 * **Templates.** `bot template list|show|create|export|import|apply`: `create NAME --from-bot BOT`
@@ -144,6 +144,11 @@ bot defaults set role technician
 bot defaults set kokoro_voice af_bella
 bot defaults edit
 ```
+
+## Extra built-in roles (0.5.1)
+
+Five more library roles, each with a small skill list on top of the template baseline (browser, computer
+use, terminal, files, and the skills-on-demand rule). Skill names are Hermes bundled skills.
 
 ## Front-ends
 
