@@ -3,7 +3,7 @@
 # Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
 # See `bot help` and DESIGN.md.
 set -uo pipefail
-BOT_VERSION="0.4.1"
+BOT_VERSION="0.4.2"
 SCHEMA=1
 
 # ---------------------------------------------------------------- paths / config
@@ -274,7 +274,7 @@ edit_file_with() { # FILE CMD... : run CMD with FILE as last arg, write stdout a
   local out; out=$(mktemp) || return 1
   "$@" "$f" >"$out" || { rm -f "$out"; return 1; }
   if [ "$(sha256sum <"$out")" = "$(sha256sum <"$f")" ]; then rm -f "$out"; return 0; fi
-  if [ "$DRY" = 1 ]; then info "[dry-run] would edit $f:"; diff -u "$f" "$out" 2>/dev/null | sed 's/^/    /' | head -40; rm -f "$out"; return 0; fi
+  if [ "$DRY" = 1 ]; then info "[dry-run] would edit $f:"; udiff "$f" "$out" | sed 's/^/    /' | head -40; rm -f "$out"; return 0; fi
   backup "$f" >/dev/null; atomic_write "$f" "$(stat -c %a "$f")" <"$out"; rm -f "$out"
   TXN_FILES+=("$f")
 }
@@ -867,7 +867,8 @@ put_file() { # FILE MODE (content on stdin) : write when different; backup an ex
   [ -f "$f" ] && backup "$f" >/dev/null; atomic_write "$f" "${mode:-}" <"$t"; rm -f "$t"; }
 udiff() { # OLD NEW -> -/+ lines (diff -u when present, else a set difference)
   if command -v diff >/dev/null 2>&1; then diff -u "$1" "$2" 2>/dev/null | tail -n +3; return 0; fi
-  awk 'NR==FNR{a[$0]++; next} {if(a[$0]>0) a[$0]--; else print "+" $0} END{for(k in a) if(a[k]>0) print "-" k}' "${1:-/dev/null}" "$2"; }
+  local o=$1; [ -f "$o" ] || o=/dev/null
+  awk 'FILENAME==ARGV[1]{a[$0]++; next} {if(a[$0]>0) a[$0]--; else print "+" $0} END{for(k in a) if(a[k]>0) print "-" k}' "$o" "$2"; }
 bot_label() { # uses R : make Hermes show the display name (profile.yaml display_name/title, bot-cli skin, `NAME` alias)
   local id=${R[id]} p n; p=$(pdir "$id"); n=$(disp); [ -d "$p" ] || return 0
   local py="$p/profile.yaml" cy="$p/config.yaml" esc; esc=$(printf '%s' "$(yq "$n")" | sed 's/[&/\]/\\&/g')
