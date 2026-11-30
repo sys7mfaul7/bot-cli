@@ -1,0 +1,45 @@
+# bot-cli registry entry: ~/.config/bots/bots.d/<id>.toml (written by `bot create`; edit with `bot edit <id> registry`)
+schema = 1
+id = "bot-3f9a1c"            # opaque and permanent: directories, ports and the Hermes profile use it
+name = "Ada"                 # display name only; `bot rename` changes this, nothing moves
+aliases = ["ada-old"]
+description = "Research helper"
+group = "lab"
+enabled = true
+legacy = false               # true = adopted by `bot migrate` with its old name as id
+origin_host = "example-host"
+managed_by = "local"         # or the central manager's id once one owns this entry
+revision = 3                 # bumped on every write; import keeps the higher revision
+created = "2026-01-01T00:00:00Z"
+updated = "2026-01-02T00:00:00Z"
+template = "bot-0a0a0a"      # bot it was cloned from (config + skills), if any
+
+[profile]
+hermes = "bot-3f9a1c"
+
+[model]
+preset = "local"
+base_url = "http://127.0.0.1:8095/v1"
+
+[sandbox]
+enabled = true               # always true: every bot runs its shell commands in its sandbox
+
+[desktop]
+enabled = true
+autostart = false
+vnc = 5914
+cdp = 9337
+resolution = "1600x900"
+
+[matrix]
+enabled = false
+mxid = ""
+
+[ui]
+color = "hsl(200 60% 50%)"
+shape = "cloud"
+character = "bot-3f9a1c"
+picture_aliases = []
+
+[mood]
+enabled = false

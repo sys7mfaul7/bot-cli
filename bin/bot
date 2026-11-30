@@ -1,0 +1,867 @@
+#!/usr/bin/env bash
+# bot: manage local Hermes bots from one per-host registry (~/.config/bots).
+# Pure bash + coreutils + awk/sed. No python needed for the CLI itself.
+# See `bot help` and DESIGN.md.
+set -uo pipefail
+BOT_VERSION="0.1.0"
+SCHEMA=1
+
+# ---------------------------------------------------------------- paths / config
+: "${HOME:?}"
+CFG="${BOT_CONFIG_DIR:-$HOME/.config/bots}"
+REG="$CFG/bots.d"
+HOSTF="$CFG/host.toml"
+STATE="${BOT_STATE_DIR:-$HOME/.local/state/bot-cli}"
+SHARE="${BOT_SHARE_DIR:-$HOME/.local/share/bot-cli}"
+ARCH="$SHARE/archive"
+BIN="${BOT_BIN_DIR:-$HOME/.local/bin}"
+SELF_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+TPL_DIR="${BOT_TEMPLATE_DIR:-$SELF_DIR/../templates}"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+DRY=0; YES=0; JSON=0
+export PATH="$BIN:$HOME/.guix-profile/bin:/run/current-system/profile/bin:$PATH"
+
+die()  { printf 'bot: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'bot: %s\n' "$*" >&2; }
+info() { printf '%s\n' "$*"; }
+need_id_arg() { [ -n "${1:-}" ] || die "missing bot id or name (see: bot list)"; }
+
+# ---------------------------------------------------------------- host config
+declare -A H=()
+toml_flat() { # FILE -> "section.key<TAB>value" lines (strict TOML subset: strings, ints, bools, string arrays)
+  awk '
+  function trim(s){ sub(/^[ \t\r]+/,"",s); sub(/[ \t\r]+$/,"",s); return s }
+  /^[ \t]*#/ || /^[ \t\r]*$/ { next }
+  /^[ \t]*\[[^]]+\][ \t\r]*$/ { s=$0; gsub(/[][ \t\r]/,"",s); sec=s "."; next }
+  {
+    i=index($0,"="); if(!i) next
+    k=trim(substr($0,1,i-1)); v=trim(substr($0,i+1))
+    if (v ~ /^"/) {
+      out=""; j=2; L=length(v)
+      while (j<=L) { c=substr(v,j,1)
+        if (c=="\\") { n=substr(v,j+1,1); if(n=="n") out=out " "; else if(n=="t") out=out " "; else out=out n; j+=2; continue }
+        if (c=="\"") break
+        out=out c; j++ }
+      v=out
+    } else if (v ~ /^\[/) {
+      sub(/^\[/,"",v); sub(/\][ \t]*(#.*)?$/,"",v)
+      n=split(v,a,","); v=""
+      for(x=1;x<=n;x++){ t=trim(a[x]); gsub(/^"|"$/,"",t); if(t!="") v=v (v==""?"":",") t }
+    } else { sub(/[ \t]*#.*$/,"",v) }
+    gsub(/\t/," ",v)
+    print sec k "\t" v
+  }' "$1"
+}
+load_host() {
+  H=()
+  H[host]="$(host_detect)"; H[home]="$HOME"; H[bots_root]="$HOME/bots"; H[hermes_home]="$HOME/.hermes"
+  H[pictures]="$HOME/Pictures"; H[template_bot]=""; H[waybar_signal]=15; H[llm_signal]=14
+  H[ports.vnc_min]=5910; H[ports.vnc_max]=5949; H[ports.cdp_min]=9333; H[ports.cdp_max]=9372
+  H[ports.cdp_offset]=3423   # legacy layout: cdp = vnc + 3423 (5910 -> 9333)
+  H[cmd.desktop]="bot-desktop"; H[cmd.access]="bot-access"; H[cmd.sandbox_exec]="bot-sandbox-exec"
+  H[cmd.matrix_login]="bot-matrix-login"; H[cmd.hermes]="hermes"; H[cmd.terminal]="foot"
+  H[sandbox_plugin]="$HOME/.local/share/bot-sandbox/plugin"
+  H[id_prefix]="bot-"
+  if [ -f "$HOSTF" ]; then
+    local k v; while IFS=$'\t' read -r k v; do H[$k]="$v"; done < <(toml_flat "$HOSTF")
+  fi
+  local x; for x in home bots_root hermes_home pictures sandbox_plugin; do H[$x]="${H[$x]/#\~/$HOME}"; done
+}
+host_detect() {
+  local h=""; [ -r /etc/hostname ] && h=$(tr -d ' \n\r' </etc/hostname)
+  [ -n "$h" ] || h=$(uname -n 2>/dev/null)
+  printf '%s' "${h%%.*}" | tr 'A-Z' 'a-z'
+}
+profiles_dir() { printf '%s/profiles' "${H[hermes_home]}"; }
+pdir() { printf '%s/profiles/%s' "${H[hermes_home]}" "$1"; }
+sbdir() { printf '%s/%s' "${H[bots_root]}" "$1"; }
+
+# ---------------------------------------------------------------- registry record I/O
+declare -A R=()
+ARR_KEYS=" aliases ui.picture_aliases "
+BOOL_KEYS=" enabled legacy sandbox.enabled desktop.enabled desktop.autostart matrix.enabled mood.enabled "
+INT_KEYS=" schema revision desktop.vnc desktop.cdp "
+ORDER=(schema id name aliases description group enabled legacy origin_host managed_by revision created updated
+       profile.hermes model.preset model.base_url
+       sandbox.enabled
+       desktop.enabled desktop.autostart desktop.vnc desktop.cdp desktop.resolution
+       matrix.enabled matrix.mxid
+       ui.color ui.shape ui.character ui.picture_aliases
+       mood.enabled)
+valid_id() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{1,31}$ ]]; }
+regfile() { printf '%s/%s.toml' "$REG" "$1"; }
+reg_ids() { local f; for f in "$REG"/*.toml; do [ -e "$f" ] || continue; f=${f##*/}; printf '%s\n' "${f%.toml}"; done; }
+load_rec() { # ID -> R
+  R=(); local f; f=$(regfile "$1"); [ -f "$f" ] || return 1
+  local k v; while IFS=$'\t' read -r k v; do R[$k]="$v"; done < <(toml_flat "$f")
+  [ "${R[id]:-}" = "$1" ] || { warn "$f: id field '${R[id]:-}' does not match file name"; return 1; }
+}
+tq() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=$(printf '%s' "$s" | tr -d '\000-\010\013-\037' | tr '\n\t' '  '); printf '"%s"' "$s"; }
+fmt_val() { # key value -> toml literal
+  local k=$1 v=$2
+  if [[ "$ARR_KEYS" == *" $k "* ]]; then
+    local out="" IFS=,; local a; for a in $v; do [ -n "$a" ] && out+="${out:+, }$(tq "$a")"; done; printf '[%s]' "$out"
+  elif [[ "$BOOL_KEYS" == *" $k "* ]]; then case "$v" in true|1|yes|on) printf true;; *) printf false;; esac
+  elif [[ "$INT_KEYS" == *" $k "* ]]; then [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$v" || printf 0
+  else tq "$v"; fi
+}
+render_rec() { # R -> toml on stdout
+  local k sec cur="" key; declare -A done_=()
+  printf '# bot-cli registry entry (schema %s). Edit with: bot edit %s registry\n' "$SCHEMA" "${R[id]}"
+  for k in "${ORDER[@]}" $(printf '%s\n' "${!R[@]}" | sort); do
+    [ -n "${done_[$k]:-}" ] && continue; done_[$k]=1
+    [ -n "${R[$k]+x}" ] || continue
+    if [[ "$k" == *.* ]]; then sec=${k%%.*}; key=${k#*.}; else sec=""; key=$k; fi
+    [[ "$key" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    if [ "$sec" != "$cur" ]; then printf '\n[%s]\n' "$sec"; cur=$sec; fi
+    printf '%s = %s\n' "$key" "$(fmt_val "$k" "${R[$k]}")"
+  done
+}
+atomic_write() { # FILE MODE (content on stdin)
+  local f=$1 mode=${2:-}; local d; d=$(dirname "$f"); mkdir -p "$d"
+  local tmp; tmp=$(mktemp "$d/.${f##*/}.tmp.XXXXXX") || return 1
+  cat >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [ -z "$mode" ] && [ -e "$f" ]; then mode=$(stat -c %a "$f"); fi
+  chmod "${mode:-644}" "$tmp"; mv -f "$tmp" "$f"
+}
+save_rec() { # R -> file (bumps revision/updated)
+  [ "$DRY" = 1 ] && { info "[dry-run] would write $(regfile "${R[id]}")"; return 0; }
+  R[revision]=$(( ${R[revision]:-0} + 1 )); R[updated]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  render_rec | atomic_write "$(regfile "${R[id]}")" 600
+}
+backup() { # FILE -> prints backup path (copy, preserves mode)
+  local f=$1; [ -e "$f" ] || return 0
+  local b="$f.bak-botcli-$TS"; [ "$DRY" = 1 ] && { info "[dry-run] backup $f"; return 0; }
+  cp -p "$f" "$b" && printf '%s\n' "$b"
+}
+
+resolve() { # name|id|alias -> id
+  local q; q=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z'); [ -n "$q" ] || return 1
+  [ -f "$(regfile "$q")" ] && { printf '%s' "$q"; return 0; }
+  local id; for id in $(reg_ids); do
+    load_rec "$id" 2>/dev/null || continue
+    local n; n=$(printf '%s' "${R[name]:-}" | tr 'A-Z' 'a-z')
+    [ "$n" = "$q" ] && { printf '%s' "$id"; return 0; }
+    local IFS=,; local a; for a in ${R[aliases]:-}; do [ "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" = "$q" ] && { printf '%s' "$id"; return 0; }; done
+  done
+  return 1
+}
+must_rec() { local id; id=$(resolve "$1") || die "unknown bot '$1' (see: bot list)"; load_rec "$id" || die "cannot read registry entry for $id"; BID=$id; }
+
+from_agent() { # refuse mutations from inside a bot's tool process
+  [ -n "${HERMES_HOME:-}${HERMES_REAL_HOME:-}" ] && return 0
+  local pid=$PPID i; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    [ "$pid" -le 1 ] 2>/dev/null && break
+    local c; c=$(tr '\0' ' ' </proc/$pid/cmdline 2>/dev/null) || break
+    case "$c" in *bot-sandbox-exec*|*venv/bin/hermes*|*hermes_cli.main*) return 0;; esac
+    pid=$(awk '{print $4}' /proc/$pid/stat 2>/dev/null) || break
+  done; return 1
+}
+guard_mut() { from_agent && { echo "bot: bots can't manage bots; ask the owner." >&2; exit 3; }; return 0; }
+
+# ---------------------------------------------------------------- live state
+port_listening() { # PORT
+  local h; h=$(printf '%04X' "$1")
+  awk -v h=":$h" '$4=="0A" && substr($2,length($2)-4)==h {f=1} END{exit !f}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+access_state() { # ID -> "sandbox" | "full SECONDS" | "full inf"
+  local f="$HOME/.local/state/bot-access/$1.json"; [ -s "$f" ] || { echo sandbox; return; }
+  local c; c=$(tr -d ' \n\t' <"$f")
+  case "$c" in *'"mode":"full"'*) ;; *) echo sandbox; return;; esac
+  local u; u=$(printf '%s' "$c" | sed -n 's/.*"until":\([0-9.]*\).*/\1/p'); [ -n "$u" ] || { echo sandbox; return; }
+  local ui=${u%%.*}; ui=${ui:-0}; [ "$ui" = 0 ] && { echo "full inf"; return; }
+  local now; now=$(date +%s); [ "$now" -ge "$ui" ] && { echo sandbox; return; }
+  echo "full $((ui-now))"
+}
+fmt_dur() { local s=$1; [ "$s" = inf ] && { echo "∞"; return; }
+  if [ "$s" -ge 3600 ]; then printf '%dh%02dm' $((s/3600)) $(((s%3600)/60)); elif [ "$s" -ge 60 ]; then printf '%dm' $((s/60)); else printf '%ds' "$s"; fi; }
+desk_state() { # uses R
+  [ "${R[desktop.enabled]:-false}" = true ] || { echo "-"; return; }
+  port_listening "${R[desktop.cdp]:-0}" && echo up || echo down
+}
+disp() { printf '%s' "${R[name]:-${R[id]}}"; }
+
+# ---------------------------------------------------------------- list / show
+sorted_ids() { # [--all] -> ids sorted by group,name ; enabled only unless --all
+  local all=${1:-} id; for id in $(reg_ids); do load_rec "$id" 2>/dev/null || continue
+    [ "$all" = --all ] || [ "${R[enabled]:-true}" = true ] || continue
+    printf '%s\t%s\t%s\n' "${R[group]:-default}" "$(disp | tr 'A-Z' 'a-z')" "$id"; done | sort | cut -f3
+}
+jstr() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; printf '"%s"' "$s"; }
+cmd_list() {
+  local fmt=table all="" with="" group=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --json) fmt=json;; --tsv) fmt=tsv;; --ids) fmt=ids;; --all) all=--all;;
+    --with) with=$2; shift;; --group) group=$2; shift;; *) die "list: unknown option $1";; esac; shift; done
+  local id first=1
+  [ "$fmt" = table ] && printf '%-12s %-10s %-10s %-4s %-14s %-8s %-11s %s\n' ID NAME GROUP ON ACCESS DESKTOP PORTS MATRIX
+  [ "$fmt" = json ] && printf '['
+  for id in $(sorted_ids $all); do load_rec "$id" || continue
+    [ -n "$group" ] && [ "${R[group]:-default}" != "$group" ] && continue
+    case "$with" in "") ;; sandbox|desktop|matrix|mood) [ "${R[$with.enabled]:-false}" = true ] || continue;; *) die "--with: sandbox|desktop|matrix|mood";; esac
+    local a acc ds; a=$(access_state "$id"); case "$a" in sandbox) acc=sandbox;; *) acc="FULL $(fmt_dur "${a#full }")";; esac
+    ds=$(desk_state)
+    case "$fmt" in
+      ids) printf '%s\n' "$id";;
+      tsv) printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(disp)" "${R[group]:-default}" "${R[enabled]:-true}" "$acc" "$ds" "${R[desktop.vnc]:-}" "${R[desktop.cdp]:-}" "${R[matrix.enabled]:-false}";;
+      json) [ $first = 1 ] || printf ','; first=0
+            printf '{"id":%s,"name":%s,"group":%s,"enabled":%s,"access":%s,"desktop":%s,"vnc":%s,"cdp":%s,"matrix":%s,"revision":%s}' \
+              "$(jstr "$id")" "$(jstr "$(disp)")" "$(jstr "${R[group]:-default}")" "${R[enabled]:-true}" "$(jstr "$acc")" "$(jstr "$ds")" \
+              "${R[desktop.vnc]:-null}" "${R[desktop.cdp]:-null}" "${R[matrix.enabled]:-false}" "${R[revision]:-0}";;
+      *) printf '%-12s %-10s %-10s %-4s %-14s %-8s %-11s %s\n' "$id" "$(disp)" "${R[group]:-default}" "$([ "${R[enabled]:-true}" = true ] && echo yes || echo no)" \
+            "$acc" "$ds" "${R[desktop.vnc]:-}/${R[desktop.cdp]:-}" "$([ "${R[matrix.enabled]:-false}" = true ] && echo "${R[matrix.mxid]:-on}" || echo -)";;
+    esac
+  done
+  [ "$fmt" = json ] && printf ']\n'
+  return 0
+}
+cmd_show() { need_id_arg "${1:-}"; must_rec "$1"
+  if [ -n "${2:-}" ]; then printf '%s\n' "${R[$2]:-}"; return; fi
+  cat "$(regfile "$BID")"
+  printf '\n# live\naccess = %s\ndesktop = %s\nprofile = %s\nsandbox = %s\n' "$(access_state "$BID")" "$(desk_state)" "$(pdir "$BID")" "$(sbdir "$BID")"
+}
+cmd_ports() { need_id_arg "${1:-}"; must_rec "$1"; [ "${R[desktop.enabled]:-false}" = true ] || exit 1; printf '%s %s\n' "${R[desktop.vnc]}" "${R[desktop.cdp]}"; }
+cmd_resolve() { resolve "${1:-}" && echo || exit 1; }
+
+# ---------------------------------------------------------------- yaml helpers (2-level, line based)
+yaml_get() { # FILE SECTION KEY
+  awk -v s="$2" -v k="$3" '
+    /^[^ #][^:]*:/ { cur=$0; sub(/:.*/,"",cur); next }
+    cur==s && $0 ~ "^  "k":" { v=$0; sub("^  "k":[ ]*","",v); sub(/[ ]+#.*$/,"",v); gsub(/^'\''|'\''$/,"",v); gsub(/^"|"$/,"",v); print v; exit }' "$1"
+}
+yaml_set() { # SECTION KEY VALUE FILE -> stdout (replace, insert under section, or append section)
+  local s=$1 k=$2 v=$3 f=$4
+  awk -v s="$s" -v k="$k" -v v="$v" '
+    BEGIN{done=0; cur=""}
+    /^[^ #][^:]*:/ { if (cur==s && !done) { print "  " k ": " v; done=1 }
+                     cur=$0; sub(/:.*/,"",cur); print; next }
+    cur==s && $0 ~ "^  "k":" { if (!done) print "  " k ": " v; done=1; next }
+    { print }
+    END{ if (!done) { if (cur==s) print "  " k ": " v; else { print s ":"; print "  " k ": " v } } }' "$f"
+}
+yaml_list_has() { # FILE SECTION KEY ITEM
+  awk -v s="$2" -v k="$3" -v it="$4" '
+    /^[^ #][^:]*:/ { cur=$0; sub(/:.*/,"",cur); inl=0; next }
+    cur==s && $0 ~ "^  "k":" { inl=1; next }
+    inl && /^  [^ -]/ { inl=0 }
+    inl && $0 ~ "^ *- *"it"[ ]*$" { f=1 }
+    END{ exit !f }' "$1"
+}
+yaml_list_add() { # SECTION KEY ITEM FILE -> stdout
+  awk -v s="$1" -v k="$2" -v it="$3" '
+    BEGIN{added=0}
+    /^[^ #][^:]*:/ { if (inl && !added) { print "    - " it; added=1 } inl=0
+                     if (cur==s && !seenk && !added) { print "  " k ":"; print "    - " it; added=1 }
+                     cur=$0; sub(/:.*/,"",cur); seenk=0; print; next }
+    cur==s && $0 ~ "^  "k":" { inl=1; seenk=1; print; next }
+    inl && /^  [^ -]/ { if (!added) { print "    - " it; added=1 } inl=0 }
+    inl && /^[ \t]*$/ { if (!added) { print "    - " it; added=1 } inl=0 }
+    { print }
+    END{ if (!added) { if (inl || (cur==s && seenk)) print "    - " it; else if (cur==s) { print "  " k ":"; print "    - " it } else { print s ":"; print "  " k ":"; print "    - " it } } }' "$4"
+}
+edit_file_with() { # FILE CMD... : run CMD with FILE as last arg, write stdout atomically (backup first)
+  local f=$1; shift
+  local out; out=$(mktemp) || return 1
+  "$@" "$f" >"$out" || { rm -f "$out"; return 1; }
+  if [ "$(sha256sum <"$out")" = "$(sha256sum <"$f")" ]; then rm -f "$out"; return 0; fi
+  if [ "$DRY" = 1 ]; then info "[dry-run] would edit $f:"; diff -u "$f" "$out" 2>/dev/null | sed 's/^/    /' | head -40; rm -f "$out"; return 0; fi
+  backup "$f" >/dev/null; atomic_write "$f" "$(stat -c %a "$f")" <"$out"; rm -f "$out"
+  TXN_FILES+=("$f")
+}
+
+# ---------------------------------------------------------------- transactions
+UNDO=(); TXN_FILES=()
+txn_add() { UNDO+=("$1"); }
+txn_rollback() { local i; warn "rolling back ${#UNDO[@]} step(s)"; for ((i=${#UNDO[@]}-1; i>=0; i--)); do warn "  undo: ${UNDO[$i]}"; bash -c "${UNDO[$i]}" || warn "  undo failed: ${UNDO[$i]}"; done; UNDO=(); }
+txn_log() { mkdir -p "$STATE"; printf '%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$1" "$2" >>"$STATE/history.log"; }
+sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+# ---------------------------------------------------------------- refresh front-ends
+refresh_bars() { [ "$DRY" = 1 ] && return 0
+  local n; for n in .waybar-real waybar; do pkill -RTMIN+"${H[waybar_signal]}" -x "$n" 2>/dev/null; pkill -RTMIN+"${H[llm_signal]}" -x "$n" 2>/dev/null; done; return 0; }
+
+# ---------------------------------------------------------------- ports / ids
+used_ports() { local id; for id in $(reg_ids); do load_rec "$id" 2>/dev/null || continue; printf '%s\n%s\n' "${R[desktop.vnc]:-}" "${R[desktop.cdp]:-}"; done; }
+alloc_ports() { # -> "vnc cdp"
+  local used; used=" $(used_ports | tr '\n' ' ') "
+  local v c off=${H[ports.cdp_offset]}
+  for ((v=${H[ports.vnc_min]}; v<=${H[ports.vnc_max]}; v++)); do
+    c=$((v+off)); [ "$c" -le "${H[ports.cdp_max]}" ] || break
+    [[ "$used" == *" $v "* || "$used" == *" $c "* ]] && continue
+    port_listening "$v" || port_listening "$c" && continue
+    echo "$v $c"; return 0
+  done; return 1
+}
+new_id() { local i id; for i in 1 2 3 4 5 6 7 8; do
+    id="${H[id_prefix]}$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ ${#id} -gt ${#H[id_prefix]} ] || id="${H[id_prefix]}$(printf '%06x' $(( (RANDOM<<9 ^ RANDOM ^ $$) & 0xffffff )))"
+    [ -e "$(regfile "$id")" ] || [ -e "$(pdir "$id")" ] || [ -e "$(sbdir "$id")" ] || { echo "$id"; return 0; }
+  done; return 1; }
+
+# ---------------------------------------------------------------- hermes
+hermes_ok() { local h; h=$(command -v "${H[cmd.hermes]}") || return 1; "$h" --version >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------- apply registry -> profile + sandbox
+apply_profile() { # uses R ; edits config.yaml keys that bind the bot to its sandbox/desktop
+  local id=${R[id]} p; p=$(pdir "$id"); local cy="$p/config.yaml"
+  [ -f "$cy" ] || { warn "$id: no $cy (skipping profile apply)"; return 0; }
+  local want_wrap="$BIN/${H[cmd.sandbox_exec]} $id" want_cwd; want_cwd="$(sbdir "$id")/workspace"
+  if [ "${R[sandbox.enabled]:-true}" = true ]; then
+    [ "$(yaml_get "$cy" terminal command_wrapper)" = "$want_wrap" ] || edit_file_with "$cy" yaml_set terminal command_wrapper "$want_wrap" ; :
+    [ "$(yaml_get "$cy" terminal cwd)" = "$want_cwd" ] || edit_file_with "$cy" yaml_set terminal cwd "$want_cwd"
+    yaml_list_has "$cy" plugins enabled bot-sandbox || edit_file_with "$cy" yaml_list_add plugins enabled bot-sandbox
+    if [ -d "${H[sandbox_plugin]}" ] && [ ! -e "$p/plugins/bot-sandbox" ]; then
+      if [ "$DRY" = 1 ]; then info "[dry-run] copy sandbox plugin into $p/plugins/bot-sandbox"
+      else mkdir -p "$p/plugins" && cp -r "${H[sandbox_plugin]}" "$p/plugins/bot-sandbox" && rm -rf "$p/plugins/bot-sandbox/__pycache__"; fi
+    fi
+  fi
+  if [ "${R[desktop.enabled]:-false}" = true ] && [ -n "${R[desktop.cdp]:-}" ]; then
+    local want_cdp="http://127.0.0.1:${R[desktop.cdp]}"
+    [ "$(yaml_get "$cy" browser cdp_url)" = "$want_cdp" ] || edit_file_with "$cy" yaml_set browser cdp_url "$want_cdp"
+  fi
+  return 0
+}
+ensure_sandbox() { # ID ; same layout as the bot-access library (mode 700)
+  local id=$1 r; r=$(sbdir "$id")
+  [ "$DRY" = 1 ] && { info "[dry-run] mkdir $r/{home,workspace,tmp,.term}"; return 0; }
+  mkdir -p "${H[bots_root]}" && { chmod 700 "${H[bots_root]}" 2>/dev/null || true; }
+  local d; for d in "$r" "$r/workspace" "$r/home" "$r/tmp" "$r/.term"; do mkdir -p "$d" && chmod 700 "$d"; done
+  [ -L "$r/home/workspace" ] || [ -e "$r/home/workspace" ] || ln -s "$r/workspace" "$r/home/workspace"
+  local gp="/var/guix/profiles/per-user/$(id -un)/guix-profile"
+  if [ -d /gnu/store ] && ! [ -L "$r/home/.guix-profile" ]; then ln -s "$gp" "$r/home/.guix-profile" 2>/dev/null || true; fi
+  if [ -d "$TPL_DIR/sandbox-home" ]; then cp -rn "$TPL_DIR/sandbox-home/." "$r/home/" 2>/dev/null || true; fi
+  return 0
+}
+
+# ---------------------------------------------------------------- create / provision
+cmd_create() {
+  guard_mut
+  local name="" id="" group="default" from="${H[template_bot]}" desc="" matrix=0 start=0 nodesk=0 soul=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --name) name=$2; shift;; --id) id=$2; shift;; --group) group=$2; shift;; --from) from=$2; shift;;
+    --no-template) from="";; --description) desc=$2; shift;; --matrix) matrix=1;; --no-matrix) matrix=0;;
+    --start-desktop) start=1;; --soul) soul=$2; shift;;
+    -*) die "create: unknown option $1";; *) [ -z "$name" ] && name=$1 || die "create: extra argument $1";; esac; shift; done
+  [ -n "$name" ] || die "usage: bot create NAME [--group G] [--from BOT|--no-template] [--matrix|--no-matrix] [--id ID]"
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,31}$ ]] || die "name: letters, digits, space . _ - (max 32)"
+  resolve "$name" >/dev/null 2>&1 && die "a bot named '$name' already exists"
+  if [ -n "$id" ]; then valid_id "$id" || die "invalid id '$id'"; else id=$(new_id) || die "could not generate an id"; fi
+  [ -e "$(regfile "$id")" ] && die "registry entry $id exists"
+  [ -e "$(pdir "$id")" ] && die "Hermes profile $(pdir "$id") already exists"
+  local tpl_id=""; if [ -n "$from" ]; then tpl_id=$(resolve "$from") || { [ -d "$(pdir "$from")" ] && tpl_id=$from; } || die "--from: unknown bot '$from'"; fi
+  [ -n "$soul" ] && { [ -f "$soul" ] || die "--soul: no such file $soul"; }
+  hermes_ok || [ "$DRY" = 1 ] || die "Hermes CLI '${H[cmd.hermes]}' does not run here; run bot create from your own terminal"
+  local ports; ports=$(alloc_ports) || die "no free desktop port pair in host.toml [ports]"
+  R=([schema]=$SCHEMA [id]=$id [name]=$name [aliases]="" [description]=$desc [group]=$group [enabled]=true [legacy]=false
+     [origin_host]=${H[host]} [managed_by]=local [revision]=0 [created]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+     [profile.hermes]=$id [model.preset]=local [sandbox.enabled]=true
+     [desktop.enabled]=true [desktop.autostart]=false [desktop.vnc]=${ports% *} [desktop.cdp]=${ports#* } [desktop.resolution]=1600x900
+     [matrix.enabled]=false [matrix.mxid]="" [ui.character]=$id [ui.picture_aliases]="" [mood.enabled]=false)
+  [ -n "$tpl_id" ] && R[template]=$tpl_id
+  info "creating $name -> id $id (group $group, desktop vnc ${R[desktop.vnc]} cdp ${R[desktop.cdp]}${tpl_id:+, template $tpl_id})"
+  [ "$DRY" = 1 ] && { render_rec; info "[dry-run] would: hermes profile create $id --no-alias ${tpl_id:+--clone-from $tpl_id}; seed SOUL/USER/MEMORY; apply config; sandbox dirs; Pictures dir"; return 0; }
+  trap 'txn_rollback; exit 1' ERR
+  set -E
+  local p; p=$(pdir "$id")
+  save_rec; txn_add "rm -f $(sq "$(regfile "$id")")"
+  local hargs=(profile create "$id" --no-alias); [ -n "$tpl_id" ] && hargs+=(--clone-from "$tpl_id"); [ -n "$desc" ] && hargs+=(--description "$desc")
+  "${H[cmd.hermes]}" "${hargs[@]}" </dev/null
+  mkdir -p "$ARCH"; txn_add "[ -d $(sq "$p") ] && mv $(sq "$p") $(sq "$ARCH/$id-rollback-$TS-profile")"
+  # identity files: always a fresh SOUL for a new bot (a template only lends config + skills)
+  local ttl="$name"
+  if [ -n "$soul" ]; then cp "$soul" "$p/SOUL.md"; else sed "s/{{NAME}}/$ttl/g" "$TPL_DIR/SOUL.md.tmpl" >"$p/SOUL.md"; fi
+  mkdir -p "$p/memories"
+  [ -s "$p/memories/USER.md" ] || cp "$TPL_DIR/USER.md.tmpl" "$p/memories/USER.md"
+  [ -s "$p/memories/MEMORY.md" ] || sed "s/{{NAME}}/$ttl/g" "$TPL_DIR/MEMORY.md.tmpl" >"$p/memories/MEMORY.md"
+  apply_profile
+  ensure_sandbox "$id"; txn_add "rmdir $(sq "$(sbdir "$id")")/{workspace,tmp,.term} 2>/dev/null; rm -f $(sq "$(sbdir "$id")")/home/{workspace,.guix-profile}; rmdir $(sq "$(sbdir "$id")")/home $(sq "$(sbdir "$id")") 2>/dev/null; true"
+  mkdir -p "${H[pictures]}/$id/moods"
+  trap - ERR; set +E; UNDO=()
+  txn_log create "$id $name"
+  info "created $name ($id): profile $p, sandbox $(sbdir "$id"), desktop vnc ${R[desktop.vnc]} / cdp ${R[desktop.cdp]}"
+  if [ $start = 1 ]; then "$0" desktop "$id" start || warn "desktop did not start (see: bot desktop $id status)"; fi
+  if [ $matrix = 1 ]; then "$0" matrix add "$id" || warn "Matrix step not finished; later: bot matrix add $id"; fi
+  refresh_bars
+  info "chat: ${H[cmd.hermes]} -p $id    edit: bot edit $id soul    desktop: bot desktop $id start"
+}
+cmd_provision() { # existing registry entry (e.g. imported) -> profile/sandbox/config
+  guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local id=$BID
+  if [ ! -d "$(pdir "$id")" ]; then
+    hermes_ok || die "Hermes CLI does not run here"
+    local hargs=(profile create "$id" --no-alias); [ -n "${R[template]:-}" ] && [ -d "$(pdir "${R[template]}")" ] && hargs+=(--clone-from "${R[template]}")
+    [ "$DRY" = 1 ] && info "[dry-run] ${H[cmd.hermes]} ${hargs[*]}" || "${H[cmd.hermes]}" "${hargs[@]}" </dev/null || die "hermes profile create failed"
+  fi
+  apply_profile; ensure_sandbox "$id"; [ "$DRY" = 1 ] || mkdir -p "${H[pictures]}/${R[ui.character]:-$id}/moods"
+  refresh_bars; info "provisioned $id"
+}
+
+# ---------------------------------------------------------------- delete / restore / orphans
+proc_uses_profile() { local id=$1 d c; for d in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+    case "$c" in *"hermes"*" -p $id "*|*"hermes"*" -p $id"|*"--profile $id"*) echo "${d#/proc/}"; return 0;; esac; done; return 1; }
+cmd_delete() {
+  guard_mut; local purge=0 q=""; while [ $# -gt 0 ]; do case "$1" in --purge) purge=1;; -*) die "delete: unknown option $1";; *) q=$1;; esac; shift; done
+  need_id_arg "$q"; must_rec "$q"; local id=$BID n; n=$(disp)
+  local pid; if pid=$(proc_uses_profile "$id"); then die "$n is running (pid $pid). Close its tab/session first."; fi
+  [ "${R[matrix.enabled]:-false}" = true ] && warn "$n is on Matrix: stop it there first (bot-matrix) or it will keep its login until the gateway re-reads profiles"
+  local dest="$ARCH/$id-$TS"
+  info "will $([ $purge = 1 ] && echo PERMANENTLY DELETE || echo "archive to $dest"):"
+  local items=("$(regfile "$id")" "$(pdir "$id")" "$(sbdir "$id")" "$HOME/.config/$id-desktop" "$HOME/.local/share/$id-desktop" "$HOME/.local/state/$id-desktop" "$HOME/.local/state/bot-access/$id.json")
+  local it; for it in "${items[@]}"; do [ -e "$it" ] && info "  $it"; done
+  [ "$DRY" = 1 ] && return 0
+  if [ $YES != 1 ]; then
+    if [ $purge = 1 ]; then printf 'type the id (%s) to purge: ' "$id"; local a; read -r a; [ "$a" = "$id" ] || die "aborted"
+    else printf 'archive %s (%s)? [y/N] ' "$n" "$id"; local a; read -r a; case "$a" in y|Y|yes) ;; *) die "aborted";; esac; fi
+  elif [ $purge = 1 ]; then die "--purge needs the interactive confirmation (no --yes)"; fi
+  command -v "${H[cmd.access]}" >/dev/null && "${H[cmd.access]}" "$id" sandbox >/dev/null 2>&1
+  command -v "${H[cmd.desktop]}" >/dev/null && "${H[cmd.desktop]}" "$id" stop >/dev/null 2>&1
+  mkdir -p "$dest"; chmod 700 "$ARCH" "$dest"
+  local i=0; for it in "${items[@]}"; do [ -e "$it" ] || continue; i=$((i+1))
+    printf '%s\t%s\n' "$i" "$it" >>"$dest/MANIFEST.tsv"; mv "$it" "$dest/$i.${it##*/}" || die "move failed: $it (partial archive in $dest)"; done
+  printf 'id=%s\nname=%s\narchived=%s\nhost=%s\n' "$id" "$n" "$TS" "${H[host]}" >"$dest/INFO"
+  if [ $purge = 1 ]; then rm -rf "$dest"; info "purged $n ($id)"; else info "archived $n ($id) -> $dest   (undo: bot restore $dest)"; fi
+  txn_log "$([ $purge = 1 ] && echo purge || echo delete)" "$id $dest"
+  refresh_bars
+  info "optional (your terminal): ${H[cmd.hermes]} profile purge-identity $id   # drops gateway routing rows for the removed profile"
+}
+cmd_restore() {
+  guard_mut; local a=${1:-}; [ -f "$a/MANIFEST.tsv" ] || die "usage: bot restore ARCHIVE_DIR (from bot delete)"
+  local i p; while IFS=$'\t' read -r i p; do [ -e "$p" ] && die "refusing: $p exists"; done <"$a/MANIFEST.tsv"
+  while IFS=$'\t' read -r i p; do [ "$DRY" = 1 ] && { info "[dry-run] $a/$i.${p##*/} -> $p"; continue; }
+    mkdir -p "$(dirname "$p")"; mv "$a/$i.${p##*/}" "$p" && info "restored $p"; done <"$a/MANIFEST.tsv"
+  [ "$DRY" = 1 ] || { mv "$a" "$a.restored-$TS"; refresh_bars; }
+}
+cmd_orphans() { # Hermes profiles with no registry entry
+  local sub=${1:-list}; local d n
+  case "$sub" in
+    list) for d in "$(profiles_dir)"/*/; do [ -d "$d" ] || continue; n=${d%/}; n=${n##*/}
+            [ -f "$(regfile "$n")" ] && continue
+            printf '%-14s %s\n' "$n" "$([ -f "$d/config.yaml" ] && echo "has config.yaml" || echo "no config.yaml")"; done;;
+    archive) guard_mut; n=${2:-}; [ -n "$n" ] || die "usage: bot orphans archive PROFILE"
+            [ -f "$(regfile "$n")" ] && die "$n is a registered bot; use: bot delete $n"
+            d="$(pdir "$n")"; [ -d "$d" ] || die "no profile $d"
+            local dest="$ARCH/orphan-$n-$TS"; info "archive $d -> $dest"
+            [ "$DRY" = 1 ] && return 0
+            mkdir -p "$ARCH"; chmod 700 "$ARCH"; mkdir -p "$dest"; chmod 700 "$dest"; printf '1\t%s\n' "$d" >"$dest/MANIFEST.tsv"
+            mv "$d" "$dest/1.$n" && info "archived (undo: bot restore $dest)"; txn_log orphan-archive "$n $dest";;
+    *) die "usage: bot orphans [list|archive PROFILE]";;
+  esac
+}
+
+# ---------------------------------------------------------------- rename / group / enable
+cmd_rename() {
+  guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local new=${2:-}; [ -n "$new" ] || die "usage: bot rename BOT NEW_NAME   (the id and every directory stay the same)"
+  [[ "$new" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,31}$ ]] || die "invalid name"
+  local other; other=$(resolve "$new" 2>/dev/null) && [ "$other" != "$BID" ] && die "'$new' already names $other"
+  local old; old=$(disp)
+  local al=",${R[aliases]:-},"; local lo; lo=$(printf '%s' "$old" | tr 'A-Z' 'a-z')
+  [[ "$al" == *",$lo,"* ]] || [ "$lo" = "$BID" ] || R[aliases]="${R[aliases]:+${R[aliases]},}$lo"
+  R[name]=$new; save_rec
+  local py; py="$(pdir "$BID")/profile.yaml"
+  if [ -f "$py" ] && grep -q '^    title:' "$py"; then edit_file_with "$py" sed "0,/^    title:.*/s//    title: $(printf '%s' "$new" | sed 's/[&/\]/\\&/g')/"; fi
+  txn_log rename "$BID $old -> $new"; refresh_bars; info "renamed $old -> $new (id $BID unchanged; '$lo' kept as an alias)"
+}
+cmd_group() {
+  local sub=${1:-list}; shift || true
+  case "$sub" in
+    list) local id; for id in $(sorted_ids --all); do load_rec "$id"; printf '%s\t%s\n' "${R[group]:-default}" "$(disp)"; done | sort | awk -F'\t' '{a[$1]=a[$1] (a[$1]?", ":"") $2} END{for(g in a) printf "%-12s %s\n", g, a[g]}' | sort;;
+    set) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; [ -n "${2:-}" ] || die "usage: bot group set BOT GROUP"
+         [[ "$2" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || die "group: lowercase letters/digits/-/_"
+         R[group]=$2; save_rec; refresh_bars; info "$(disp) -> group $2";;
+    rename) guard_mut; [ -n "${2:-}" ] || die "usage: bot group rename OLD NEW"; local id n=0
+         for id in $(reg_ids); do load_rec "$id"; [ "${R[group]:-default}" = "$1" ] && { R[group]=$2; save_rec; n=$((n+1)); }; done; info "moved $n bot(s)";;
+    *) die "usage: bot group list | set BOT GROUP | rename OLD NEW";;
+  esac
+}
+cmd_enable() { guard_mut; need_id_arg "${2:-}"; must_rec "$2"
+  if [ "$1" = enable ]; then R[enabled]=true; else R[enabled]=false
+    command -v "${H[cmd.access]}" >/dev/null && "${H[cmd.access]}" "$BID" sandbox >/dev/null 2>&1
+    command -v "${H[cmd.desktop]}" >/dev/null && [ "$DRY" = 0 ] && "${H[cmd.desktop]}" "$BID" stop >/dev/null 2>&1; fi
+  save_rec; refresh_bars; info "$(disp): ${1}d"; }
+
+# ---------------------------------------------------------------- edit / skills
+cmd_edit() {
+  guard_mut; need_id_arg "${1:-}"; must_rec "$1"; local what=${2:-} p; p=$(pdir "$BID")
+  if [ -z "$what" ]; then info "bot edit $BID soul|user|memory|config|profile|registry"; return 2; fi
+  local f; case "$what" in
+    soul) f="$p/SOUL.md";; user) f="$p/memories/USER.md";; memory) f="$p/memories/MEMORY.md";;
+    config) f="$p/config.yaml";; profile) f="$p/profile.yaml";; registry) f=$(regfile "$BID");;
+    *) die "edit: soul|user|memory|config|profile|registry";; esac
+  [ -e "$f" ] || { [ "$what" = registry ] && die "missing $f"; mkdir -p "$(dirname "$f")"; : >"$f"; }
+  local b; b=$(backup "$f"); local ed=${VISUAL:-${EDITOR:-nvim}}; command -v "${ed%% *}" >/dev/null || ed=vi
+  $ed "$f"
+  if [ -n "$b" ] && [ "$(sha256sum <"$b")" = "$(sha256sum <"$f")" ]; then rm -f "$b"; info "unchanged"
+  else info "saved (backup: ${b:-none})"; [ "$what" = registry ] && { toml_flat "$f" >/dev/null && load_rec "$BID" && info "registry ok"; refresh_bars; }; txn_log edit "$BID $what"; fi
+}
+skills_dir() { printf '%s/skills' "$(pdir "$1")"; }
+cmd_skills() {
+  need_id_arg "${1:-}"; must_rec "$1"; local sub=${2:-list} sd; sd=$(skills_dir "$BID"); shift 2 2>/dev/null || shift $#
+  case "$sub" in
+    list) [ -d "$sd" ] || { info "(no skills dir)"; return 0; }
+          find "$sd" -mindepth 2 -maxdepth 3 -name SKILL.md -printf '%P\n' 2>/dev/null | sed 's|/SKILL.md$||' | sort;;
+    add) guard_mut; local src=${1:-} cat=local; [ "${2:-}" = --category ] && cat=${3:-local}
+         [ -f "$src/SKILL.md" ] || die "usage: bot skills BOT add DIR [--category C]   (DIR must contain SKILL.md)"
+         local dst="$sd/$cat/$(basename "$src")"; [ -e "$dst" ] && die "$dst exists"
+         [ "$DRY" = 1 ] && { info "[dry-run] copy $src -> $dst"; return 0; }
+         mkdir -p "$sd/$cat" && cp -r "$src" "$dst" && info "added $cat/$(basename "$src")"; txn_log skills-add "$BID $dst";;
+    rm) guard_mut; local s=${1:-}; [ -n "$s" ] || die "usage: bot skills BOT rm CATEGORY/SKILL|SKILL"
+        local hit; hit=$(find "$sd" -mindepth 1 -maxdepth 2 -type d \( -path "$sd/$s" -o -name "$s" \) | head -1)
+        [ -n "$hit" ] && [ -f "$hit/SKILL.md" ] || die "no skill '$s'"
+        local dest="$ARCH/skills/$BID-${s//\//_}-$TS"; [ "$DRY" = 1 ] && { info "[dry-run] $hit -> $dest"; return 0; }
+        mkdir -p "$ARCH/skills"; mv "$hit" "$dest" && info "removed $s (archived: $dest)"; txn_log skills-rm "$BID $dest";;
+    edit) local s=${1:-}; local hit; hit=$(find "$sd" -mindepth 1 -maxdepth 2 -type d \( -path "$sd/$s" -o -name "$s" \) | head -1)
+          [ -n "$hit" ] && [ -f "$hit/SKILL.md" ] || die "no skill '$s'"
+          backup "$hit/SKILL.md" >/dev/null; ${VISUAL:-${EDITOR:-nvim}} "$hit/SKILL.md";;
+    hermes) exec "${H[cmd.hermes]}" -p "$BID" skills "$@";;
+    *) die "usage: bot skills BOT list|add DIR [--category C]|rm SKILL|edit SKILL|hermes ARGS...";;
+  esac
+}
+
+# ---------------------------------------------------------------- sandbox / desktop / matrix
+cmd_sandbox() {
+  need_id_arg "${1:-}"; must_rec "$1"; local sub=${2:-status}; shift 2 2>/dev/null || shift $#
+  case "$sub" in
+    status) local a; a=$(access_state "$BID"); printf '%s: %s  (%s)\n' "$(disp)" "$([ "$a" = sandbox ] && echo sandboxed || echo "FULL access, $(fmt_dur "${a#full }") left")" "$(sbdir "$BID")";;
+    lock) guard_mut; exec "${H[cmd.access]}" "$BID" sandbox;;
+    unlock) guard_mut; exec "${H[cmd.access]}" "$BID" full "$@";;
+    toggle) guard_mut; exec "${H[cmd.access]}" "$BID" toggle "$@";;
+    ensure) guard_mut; ensure_sandbox "$BID"; info "ok: $(sbdir "$BID")";;
+    reset) guard_mut; local h; h="$(sbdir "$BID")/home"; local dest="$ARCH/sandbox-home-$BID-$TS"
+           [ "$DRY" = 1 ] && { info "[dry-run] $h -> $dest, recreate"; return 0; }
+           mkdir -p "$ARCH"; [ -d "$h" ] && mv "$h" "$dest"; ensure_sandbox "$BID"; info "sandbox home reset (old: $dest)";;
+    *) die "usage: bot sandbox BOT status|lock|unlock [--for DUR]|toggle|ensure|reset";;
+  esac
+}
+cmd_desktop() {
+  need_id_arg "${1:-}"; must_rec "$1"; local sub=${2:-status}
+  [ "${R[desktop.enabled]:-false}" = true ] || die "$(disp) has no desktop (bot edit $BID registry: [desktop] enabled = true)"
+  command -v "${H[cmd.desktop]}" >/dev/null || die "desktop helper '${H[cmd.desktop]}' not installed"
+  case "$sub" in start|stop|restart|status|view) exec "${H[cmd.desktop]}" "$BID" "$sub";;
+    ports) echo "vnc 127.0.0.1:${R[desktop.vnc]}  cdp http://127.0.0.1:${R[desktop.cdp]}";;
+    *) die "usage: bot desktop BOT start|stop|restart|status|view|ports";; esac
+}
+cmd_matrix() {
+  local sub=${1:-status}; shift || true
+  case "$sub" in
+    status) local id; for id in $(sorted_ids --all); do load_rec "$id"; printf '%-12s %-10s %s\n' "$id" "$(disp)" "$([ "${R[matrix.enabled]:-false}" = true ] && echo "${R[matrix.mxid]:-on}" || echo off)"; done;;
+    add) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; shift
+         command -v "${H[cmd.matrix_login]}" >/dev/null || die "Matrix login helper '${H[cmd.matrix_login]}' not installed on this host"
+         [ -t 0 ] || die "Matrix registration asks for a password: run it in your own terminal: bot matrix add $BID"
+         info "Matrix for $(disp) ($BID): the helper prompts for the password itself; bot-cli never sees or stores it."
+         "${H[cmd.matrix_login]}" "$BID" "$@" || die "Matrix helper failed (it may not know '$BID' yet)"
+         R[matrix.enabled]=true; [ -n "${H[matrix.server_name]:-}" ] && R[matrix.mxid]="@$BID:${H[matrix.server_name]}"; save_rec; info "registry: matrix enabled";;
+    off) guard_mut; need_id_arg "${1:-}"; must_rec "$1"; R[matrix.enabled]=false; save_rec; info "registry: matrix off (login in the profile is untouched)";;
+    *) die "usage: bot matrix status | add BOT [--create] | off BOT";;
+  esac
+}
+
+# ---------------------------------------------------------------- doctor
+cmd_doctor() {
+  local only=${1:-} nfail=0 nwarn=0
+  ok()   { printf '  ok    %s\n' "$*"; }
+  bad()  { printf '  FAIL  %s\n' "$*"; nfail=$((nfail+1)); }
+  meh()  { printf '  warn  %s\n' "$*"; nwarn=$((nwarn+1)); }
+  info "host ${H[host]}  registry $REG  ($(reg_ids | wc -l) bots)"
+  [ -f "$HOSTF" ] && ok "host.toml" || meh "no $HOSTF (defaults used; run: bot migrate --write or install.sh)"
+  local f; for f in "$HOME"/.config/*-hold-bots; do [ -e "$f" ] && meh "hold flag $f is set: legacy wrappers refuse to start bots on this host"; done
+  local seen=" " id
+  for id in $(reg_ids); do [ -n "$only" ] && [ "$id" != "$(resolve "$only")" ] && continue
+    info "$id"
+    load_rec "$id" || { bad "registry entry unreadable"; continue; }
+    local p; p=$(pdir "$id"); local cy="$p/config.yaml"
+    [ -d "$p" ] && ok "profile $p" || bad "missing profile $p (bot provision $id)"
+    if [ "${R[sandbox.enabled]:-true}" = true ]; then
+      [ -d "$(sbdir "$id")/home" ] && [ -d "$(sbdir "$id")/workspace" ] && ok "sandbox dirs" || bad "sandbox dirs missing (bot sandbox $id ensure)"
+      if [ -f "$cy" ]; then
+        [ "$(yaml_get "$cy" terminal command_wrapper)" = "$BIN/${H[cmd.sandbox_exec]} $id" ] && ok "terminal.command_wrapper" || bad "terminal.command_wrapper is not '$BIN/${H[cmd.sandbox_exec]} $id' (bot apply $id)"
+        [ "$(yaml_get "$cy" terminal cwd)" = "$(sbdir "$id")/workspace" ] && ok "terminal.cwd" || meh "terminal.cwd differs (bot apply $id)"
+        yaml_list_has "$cy" plugins enabled bot-sandbox && ok "plugin bot-sandbox enabled" || bad "plugins.enabled lacks bot-sandbox"
+      fi
+      [ -d "$p/plugins/bot-sandbox" ] && ok "plugin dir" || meh "no $p/plugins/bot-sandbox"
+    fi
+    if [ "${R[desktop.enabled]:-false}" = true ]; then
+      local v=${R[desktop.vnc]:-} c=${R[desktop.cdp]:-}
+      [[ "$seen" == *" $v "* || "$seen" == *" $c "* ]] && bad "port collision vnc $v / cdp $c" ; seen+="$v $c "
+      [ -f "$cy" ] && { [ "$(yaml_get "$cy" browser cdp_url)" = "http://127.0.0.1:$c" ] && ok "browser.cdp_url :$c" || bad "browser.cdp_url != http://127.0.0.1:$c (bot apply $id)"; }
+      ok "desktop $(desk_state) (vnc $v, cdp $c)"
+    fi
+  done
+  info "integrations"
+  local ba="$HOME/.local/share/bot-sandbox/botaccess.py"
+  [ -f "$ba" ] && { grep -q 'bots.d' "$ba" && ok "bot-access reads the registry" || meh "bot-access uses its own hardcoded bot list"; }
+  local bd; bd=$(command -v "${H[cmd.desktop]}" 2>/dev/null); [ -n "$bd" ] && for f in "$bd" "$bd".*hold; do [ -f "$f" ] || continue
+    grep -q '.config/bots/bots.d' "$f" && ok "${f##*/} reads the registry" || meh "${f##*/} uses a hardcoded port table"; done
+  local se; se=$(command -v "${H[cmd.sandbox_exec]}" 2>/dev/null); [ -n "$se" ] && { grep -q 'profiles/\[a-z\]+/' "$se" && meh "${se##*/}: snapshot regex only matches [a-z]+ ids (new bot-xxxxxx ids need [a-z0-9_-]+)" || ok "${se##*/} accepts generated ids"; }
+  local o; o=$(cmd_orphans list); [ -n "$o" ] && meh "Hermes profiles not in the registry: $(printf '%s' "$o" | awk '{print $1}' | tr '\n' ' ')(bot orphans)"
+  info "result: $nfail fail, $nwarn warn"; [ $nfail = 0 ]
+}
+cmd_apply() { guard_mut; local id; for id in ${1:-$(reg_ids)}; do id=$(resolve "$id") || die "unknown bot"; load_rec "$id"; apply_profile; ensure_sandbox "$id"; info "applied $id"; done; }
+
+# ---------------------------------------------------------------- migrate (adopt existing profiles)
+legacy_ports() { # ID -> "vnc cdp" from the legacy desktop helper's case table
+  local f m; for f in "$BIN/${H[cmd.desktop]}" "$BIN/${H[cmd.desktop]}".*hold; do [ -f "$f" ] || continue
+    m=$(grep -o "[ (|]$1) echo \"[0-9]* [0-9]*\"" "$f" | head -1 | grep -o '[0-9]\+ [0-9]\+'); [ -n "$m" ] && { echo "$m"; return 0; }; done; return 1; }
+lounge_field() { # ID FIELD -> value from the Matrix lounge json (flat, line based)
+  local lf="${H[matrix.lounge_config]:-}"; lf="${lf/#\~/$HOME}"; [ -f "$lf" ] || return 1
+  awk -v id="\"$1\": {" -v fld="\"$2\":" 'index($0,id){on=1;n=0;next} on{n++; if(index($0,fld)){v=$0; sub(/.*": *"/,"",v); sub(/".*/,"",v); print v; exit} if(n>12) exit}' "$lf"
+}
+pyaml() { awk -v k="$2" '$0 ~ "^ *"k":" {v=$0; sub("^ *"k": *","",v); gsub(/^'\''|'\''$/,"",v); gsub(/^"|"$/,"",v); print v; exit}' "$1" 2>/dev/null; }
+cmd_migrate() {
+  local write=0 force=0; while [ $# -gt 0 ]; do case "$1" in --write) write=1;; --dry-run) write=0;; --force) force=1;; *) die "migrate: --dry-run|--write [--force]";; esac; shift; done
+  [ $write = 1 ] && guard_mut
+  if [ ! -f "$HOSTF" ]; then
+    info "# $HOSTF (new)"; host_toml_default
+    [ $write = 1 ] && { host_toml_default | atomic_write "$HOSTF" 600; load_host; }
+  fi
+  local d id n=0 skipped=""
+  for d in "$(profiles_dir)"/*/; do [ -d "$d" ] || continue; id=${d%/}; id=${id##*/}
+    valid_id "$id" || { skipped+=" $id(invalid id)"; continue; }
+    [ -f "$d/config.yaml" ] || { skipped+=" $id(no config.yaml: not a bot; see bot orphans)"; continue; }
+    if [ -f "$(regfile "$id")" ] && [ $force = 0 ]; then skipped+=" $id(already registered)"; continue; fi
+    local cy="$d/config.yaml" py="$d/profile.yaml" nm title al="" ports vnc cdp mx
+    title=$( [ -f "$py" ] && pyaml "$py" title ); nm=$(lounge_field "$id" display); [ -n "$nm" ] || nm=$title
+    [ -n "$nm" ] && [ "$nm" != "''" ] || nm="$(printf '%s' "${id:0:1}" | tr a-z A-Z)${id:1}"
+    [ "$(printf '%s' "$nm" | tr 'A-Z' 'a-z')" = "$id" ] && nm="$(printf '%s' "${id:0:1}" | tr a-z A-Z)${id:1}"
+    local lnm; lnm=$(printf '%s' "$nm" | tr 'A-Z' 'a-z'); [ "$lnm" != "$id" ] && al=$lnm
+    cdp=$(yaml_get "$cy" browser cdp_url | grep -o '[0-9]*$'); ports=$(legacy_ports "$id") || ports=""
+    vnc=${ports% *}; [ -n "$cdp" ] || cdp=${ports#* }
+    [ -n "$vnc" ] || { [ -n "$cdp" ] && vnc=$((cdp - ${H[ports.cdp_offset]})); }
+    mx=$(lounge_field "$id" mxid)
+    local pics="" pd; for pd in "${H[pictures]}"/*/; do pd=${pd%/}; pd=${pd##*/}; local lp; lp=$(printf '%s' "$pd" | tr 'A-Z' 'a-z')
+      [ "$lp" = "$id" ] || [ "$lp" = "$lnm" ] && pics="${pics:+$pics,}$pd"; done
+    local desc=""; [ -f "$py" ] && desc=$(pyaml "$py" description)
+    R=([schema]=$SCHEMA [id]=$id [name]=$nm [aliases]=$al [description]=$desc [group]=default [enabled]=true [legacy]=true
+       [origin_host]=${H[host]} [managed_by]=local [revision]=0 [created]=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+       [profile.hermes]=$id [model.preset]=local [model.base_url]=$(yaml_get "$cy" model base_url)
+       [sandbox.enabled]=$([ -n "$(yaml_get "$cy" terminal command_wrapper)" ] && echo true || echo false)
+       [desktop.enabled]=$([ -n "$cdp" ] && echo true || echo false) [desktop.autostart]=true [desktop.vnc]=$vnc [desktop.cdp]=$cdp [desktop.resolution]=1600x900
+       [matrix.enabled]=$([ -n "$mx" ] && echo true || echo false) [matrix.mxid]=$mx
+       [ui.color]=$( [ -f "$py" ] && pyaml "$py" color ) [ui.shape]=$( [ -f "$py" ] && pyaml "$py" shape ) [ui.character]=$id [ui.picture_aliases]=$pics
+       [mood.enabled]=$([ -f "$d/mood.json" ] && echo true || echo false))
+    n=$((n+1)); info "# $(regfile "$id")"; render_rec; info ""
+    [ $write = 1 ] && { R[revision]=0; save_rec; }
+  done
+  info "# $n bot(s) $([ $write = 1 ] && echo written || echo "found (dry run; write with: bot migrate --write)")"
+  [ -n "$skipped" ] && info "# skipped:$skipped"
+  [ $write = 1 ] && refresh_bars; return 0
+}
+host_toml_default() {
+  cat <<EOF
+# bot-cli host config (local to this machine; never committed). Generated $(date -u +%FT%TZ).
+schema = $SCHEMA
+host = "$(host_detect)"
+role = "runner"
+bots_root = "~/bots"
+hermes_home = "~/.hermes"
+pictures = "~/Pictures"
+template_bot = ""
+id_prefix = "bot-"
+waybar_signal = 15
+llm_signal = 14
+
+[ports]
+vnc_min = 5910
+vnc_max = 5949
+cdp_min = 9333
+cdp_max = 9372
+cdp_offset = 3423
+
+[cmd]
+hermes = "hermes"
+desktop = "bot-desktop"
+access = "bot-access"
+sandbox_exec = "bot-sandbox-exec"
+matrix_login = "bot-matrix-login"
+terminal = "foot"
+
+[matrix]
+server_name = ""
+lounge_config = ""
+
+[sync]
+manager = ""
+EOF
+}
+cmd_migrate_ids() {
+  local mode=${1:---plan}
+  case "$mode" in
+    --plan) local id any=0; for id in $(reg_ids); do load_rec "$id"; [ "${R[legacy]:-false}" = true ] || continue; any=1
+        info "$(disp) ($id) -> ${H[id_prefix]}<6 hex>   [planned, not applied]"
+        local x; for x in "$(pdir "$id")" "$(sbdir "$id")" "$HOME/.config/$id-desktop" "$HOME/.local/share/$id-desktop" "$HOME/.local/state/$id-desktop" "$HOME/.local/state/bot-access/$id.json" "$(regfile "$id")"; do
+          [ -e "$x" ] && info "  mv $x -> ${x/$id/<new>}"; done
+        info "  hermes profile rename $id <new>   (migrates session/routing identity; gateway reload needed)"
+        info "  config.yaml: command_wrapper/cwd/cdp_url rewritten; legacy wrappers ($id, $id-desktop, ...) re-pointed"
+        [ "${R[matrix.enabled]:-false}" = true ] && info "  Matrix id ${R[matrix.mxid]:-} cannot be renamed; it stays and is mapped to <new>"
+        info "  needs: bot stopped, desktop stopped, owner approval"; done
+        [ $any = 1 ] || info "no legacy ids";;
+    --apply) die "migrate-ids --apply is not implemented yet (planned; needs owner approval and a stopped bot)";;
+    *) die "usage: bot migrate-ids [--plan]";;
+  esac
+}
+
+# ---------------------------------------------------------------- export / import (sync interface)
+cmd_export() {
+  local out="" ids=(); while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift;; --all) ;; *) ids+=("$(resolve "$1" || die "unknown bot $1")");; esac; shift; done
+  [ ${#ids[@]} -gt 0 ] || mapfile -t ids < <(reg_ids)
+  out=${out:-./bots-export-${H[host]}-$TS}; mkdir -p "$out/bots" || die "cannot create $out"
+  local id files=""; for id in "${ids[@]}"; do cp "$(regfile "$id")" "$out/bots/$id.toml"; files+="$id = \"$(sha256sum <"$out/bots/$id.toml" | cut -d' ' -f1)\""$'\n'; done
+  { printf 'format = "bot-cli-export"\nschema = %s\nversion = "%s"\nhost = "%s"\nexported_at = "%s"\ncount = %s\n\n[sha256]\n%s' \
+      "$SCHEMA" "$BOT_VERSION" "${H[host]}" "$(date -u +%FT%TZ)" "${#ids[@]}" "$files"; } >"$out/manifest.toml"
+  info "exported ${#ids[@]} registry entr$([ ${#ids[@]} = 1 ] && echo y || echo ies) to $out (registry only: no profiles, memories or credentials)"
+}
+cmd_import() {
+  local dir="" replace=0 prov=0; while [ $# -gt 0 ]; do case "$1" in --replace) replace=1;; --provision) prov=1;; -*) die "import: unknown $1";; *) dir=$1;; esac; shift; done
+  [ -f "$dir/manifest.toml" ] || die "usage: bot import DIR [--dry-run] [--replace] [--provision]"
+  guard_mut
+  declare -A M=(); local k v; while IFS=$'\t' read -r k v; do M[$k]=$v; done < <(toml_flat "$dir/manifest.toml")
+  [ "${M[format]:-}" = bot-cli-export ] || die "not a bot-cli export"
+  [ "${M[schema]:-0}" -le "$SCHEMA" ] || die "export schema ${M[schema]} is newer than this bot-cli ($SCHEMA); upgrade first"
+  local f id; for f in "$dir"/bots/*.toml; do [ -e "$f" ] || continue; id=${f##*/}; id=${id%.toml}
+    valid_id "$id" || { warn "skip $f: invalid id"; continue; }
+    [ "$(sha256sum <"$f" | cut -d' ' -f1)" = "${M[sha256.$id]:-}" ] || { warn "skip $id: checksum mismatch"; continue; }
+    declare -A IN=(); while IFS=$'\t' read -r k v; do IN[$k]=$v; done < <(toml_flat "$f")
+    [ "${IN[id]:-}" = "$id" ] || { warn "skip $id: id field mismatch"; continue; }
+    if [ -f "$(regfile "$id")" ]; then load_rec "$id"
+      if [ $replace = 0 ] && [ "${IN[revision]:-0}" -le "${R[revision]:-0}" ]; then info "keep  $id (local rev ${R[revision]:-0} >= incoming ${IN[revision]:-0})"; continue; fi
+      info "update $id (rev ${R[revision]:-0} -> ${IN[revision]:-0})"
+    else info "add   $id"; fi
+    [ "$DRY" = 1 ] && continue
+    local bk; bk=$(backup "$(regfile "$id")"); cp "$f" "$(regfile "$id").tmp" && chmod 600 "$(regfile "$id").tmp" && mv "$(regfile "$id").tmp" "$(regfile "$id")"
+    [ $prov = 1 ] && "$0" provision "$id"
+  done
+  [ "$DRY" = 1 ] || refresh_bars
+}
+
+# ---------------------------------------------------------------- front-end feeds
+I_LOCK=$'\xf3\xb0\x8c\xbe'; I_OPEN=$'\xf3\xb0\x8c\xbf'; I_DESK=$'\xf3\xb0\x8d\xb9'
+cmd_rows() { # llm-menu rows: KEY<TAB>LABEL
+  local id n=0 full=0 up=0
+  for id in $(sorted_ids); do load_rec "$id"; n=$((n+1))
+    local a; a=$(access_state "$id"); [ "$(desk_state)" = up ] && up=$((up+1))
+    if [ "$a" != sandbox ]; then full=$((full+1)); printf 'access:%s\t● %s full access %s left (lock)\n' "$id" "$(disp)" "$(fmt_dur "${a#full }")"; fi
+  done
+  if [ $n = 0 ]; then printf 'bot:menu\tbots: none on this host (create…)\n'
+  else printf 'bot:menu\t%s bots: %d, %d sandboxed, %d desktop%s up…\n' "$([ $full = 0 ] && echo "$I_LOCK" || echo "$I_OPEN")" $n $((n-full)) $up "$([ $up = 1 ] || echo s)"; fi
+}
+cmd_services() { # llm-panel registry lines for bot desktops (shown only while up)
+  local id; for id in $(sorted_ids); do load_rec "$id"; [ "${R[desktop.enabled]:-false}" = true ] || continue
+    local lbl; lbl="$(disp | tr 'A-Z ' 'a-z_')-desk"
+    printf '%s %s http no health=/json/version botdesk=%s hide_down=yes log=~/.local/state/%s-desktop/chromium.log info=%s_desktop,_vnc_:%s\n' \
+      "$lbl" "${R[desktop.cdp]}" "$id" "$id" "$(disp | tr ' ' '_')" "${R[desktop.vnc]}"; done
+}
+cmd_waybar() {
+  local id n=0 tip="<b>bots</b> · ${H[host]}" full=() up=0
+  for id in $(sorted_ids); do load_rec "$id"; n=$((n+1))
+    local a ds; a=$(access_state "$id"); ds=$(desk_state); [ "$ds" = up ] && up=$((up+1))
+    local nm; nm=$(disp | sed 's/&/\&amp;/g; s/</\&lt;/g')
+    if [ "$a" = sandbox ]; then tip+=$'\n'"$I_LOCK $nm  sandbox"; else full+=("$nm $(fmt_dur "${a#full }")"); tip+=$'\n'"<span color='#e0af68'>$I_OPEN $nm  FULL $(fmt_dur "${a#full }")</span>"; fi
+    [ "$ds" = up ] && tip+="  · $I_DESK desktop up (vnc :${R[desktop.vnc]})"
+  done
+  if [ $n = 0 ]; then printf '{"text":"","tooltip":"no bots on this host","class":"empty","alt":"empty"}\n'; return 0; fi
+  tip+=$'\n\n'"click: bot menu · right-click: lock all"
+  local text cls
+  if [ ${#full[@]} = 0 ]; then text="<span rise='1pt'>$I_LOCK</span>"; cls=locked
+  else local IFS='·'; text="<span rise='1pt'>$I_OPEN</span> ${full[*]}"; cls=unlocked; unset IFS; fi
+  [ $up -gt 0 ] && { text+=" <span rise='1pt'>$I_DESK</span>$up"; cls+=" desktop"; }
+  local cj="" c; for c in $cls; do cj+="${cj:+,}$(jstr "$c")"; done
+  printf '{"text":%s,"tooltip":%s,"class":[%s],"alt":%s}\n' "$(jstr "$text")" "$(jstr "$tip")" "$cj" "$(jstr "${cls%% *}")"
+}
+cmd_lock_all() { guard_mut; local id; for id in $(reg_ids); do [ "$(access_state "$id")" = sandbox ] || "${H[cmd.access]}" "$id" sandbox >/dev/null 2>&1; done; refresh_bars; }
+
+bemenu_pick() { # PROMPT ; items on stdin
+  local ui="$HOME/.config/rices/current/ui.sh"; [ -f "$ui" ] && . "$ui" 2>/dev/null
+  BEMENU_BACKEND=wayland bemenu -i -l 15 -p "$1" -H 22 --fn 'DejaVu Sans Mono, Symbols Nerd Font Mono 11' \
+    --tb '#010409' --tf "${RICE_MENU_TITLE:-#4a8cff}" --fb '#010409' --ff '#c1c3c9' --nb '#010409' --nf '#c1c3c9' \
+    --hb "${RICE_SELECT_BG:-#0f2454}" --hf "${RICE_SELECT_FG:-#c1c3c9}" --ab '#010409' --af '#c1c3c9' -B 0
+}
+term_hold() { setsid -f "${H[cmd.terminal]}" --app-id=foot-float -e sh -c "$1; echo; printf '[enter to close] '; read -r _" >/dev/null 2>&1; }
+term_run() { setsid -f "${H[cmd.terminal]}" -e sh -c "$1" >/dev/null 2>&1; }
+cmd_menu() {
+  guard_mut; local self; self=$(readlink -f "$0")
+  while :; do
+    local id rows=() keys=()
+    for id in $(sorted_ids --all); do load_rec "$id"
+      local a ds acc; a=$(access_state "$id"); ds=$(desk_state); acc=$([ "$a" = sandbox ] && echo "$I_LOCK sandbox" || echo "$I_OPEN FULL $(fmt_dur "${a#full }")")
+      rows+=("$(printf '%-10s %-9s %-16s %s%s' "$(disp)" "${R[group]:-default}" "$acc" "$([ "$ds" = up ] && echo "● desktop" || echo "○ desktop")" "$([ "${R[enabled]:-true}" = true ] || echo "  (disabled)")")"); keys+=("$id"); done
+    rows+=("+ create bot…" "$I_LOCK lock all bots" "status / doctor"); keys+=(":create" ":lockall" ":doctor")
+    local sel; sel=$(printf '%s\n' "${rows[@]}" | bemenu_pick "BOTS") || return 0; [ -n "$sel" ] || return 0
+    local i k=""; for i in "${!rows[@]}"; do [ "${rows[$i]}" = "$sel" ] && k=${keys[$i]}; done
+    case "$k" in "") return 0;;
+      :create) term_hold "printf 'name for the new bot: '; read -r n; [ -n \"\$n\" ] && $(sq "$self") create \"\$n\""; return 0;;
+      :lockall) cmd_lock_all; return 0;;
+      :doctor) term_hold "$(sq "$self") list; echo; $(sq "$self") doctor"; return 0;; esac
+    load_rec "$k"; local ds a; ds=$(desk_state); a=$(access_state "$k")
+    local acts=("chat (${H[cmd.hermes]} -p $k)")
+    [ "${R[desktop.enabled]:-false}" = true ] && { [ "$ds" = up ] && acts+=("desktop view" "desktop stop") || acts+=("desktop start"); }
+    [ "$a" = sandbox ] && acts+=("unlock full access 60m") || acts+=("lock (back to sandbox)")
+    acts+=("edit SOUL.md" "edit USER.md" "edit MEMORY.md" "edit config.yaml" "edit registry" "skills" "rename…" "group…" "$([ "${R[enabled]:-true}" = true ] && echo disable || echo enable)" "details" "‹ back")
+    local act; act=$(printf '%s\n' "${acts[@]}" | bemenu_pick "$(disp | tr 'a-z' 'A-Z')") || return 0
+    case "$act" in
+      chat*) term_run "${H[cmd.hermes]} -p $k";;
+      "desktop view") "${H[cmd.desktop]}" "$k" view >/dev/null 2>&1 &;;
+      "desktop start") term_hold "${H[cmd.desktop]} $k start";;
+      "desktop stop") term_hold "${H[cmd.desktop]} $k stop";;
+      unlock*) "${H[cmd.access]}" "$k" full --for 60m >/dev/null 2>&1; refresh_bars;;
+      lock*) "${H[cmd.access]}" "$k" sandbox >/dev/null 2>&1; refresh_bars;;
+      "edit SOUL.md") term_run "$(sq "$self") edit $k soul";;
+      "edit USER.md") term_run "$(sq "$self") edit $k user";;
+      "edit MEMORY.md") term_run "$(sq "$self") edit $k memory";;
+      "edit config.yaml") term_run "$(sq "$self") edit $k config";;
+      "edit registry") term_run "$(sq "$self") edit $k registry";;
+      skills) term_hold "$(sq "$self") skills $k list";;
+      rename*) term_hold "printf 'new name for %s: ' $(sq "$(disp)"); read -r n; [ -n \"\$n\" ] && $(sq "$self") rename $k \"\$n\"";;
+      group*) term_hold "$(sq "$self") group list; printf 'group for %s: ' $(sq "$(disp)"); read -r g; [ -n \"\$g\" ] && $(sq "$self") group set $k \"\$g\"";;
+      disable|enable) "$self" "$act" "$k" >/dev/null 2>&1;;
+      details) term_hold "$(sq "$self") show $k; echo; $(sq "$self") doctor $k";;
+      *) continue;;
+    esac
+    return 0
+  done
+}
+
+# ---------------------------------------------------------------- help / main
+usage() { cat <<EOF
+bot $BOT_VERSION - manage local Hermes bots (registry: $REG)
+
+  bot list [--json|--tsv|--ids] [--all] [--group G] [--with sandbox|desktop|matrix|mood]
+  bot show BOT [KEY]                 registry entry + live state
+  bot create NAME [--group G] [--from BOT|--no-template] [--matrix|--no-matrix] [--start-desktop] [--soul FILE] [--id ID]
+  bot provision BOT                  build profile/sandbox/config for an existing (e.g. imported) entry
+  bot delete BOT [--purge]           archive (default) or permanently remove
+  bot restore ARCHIVE_DIR
+  bot rename BOT NEW_NAME            display name only; id and directories never move
+  bot edit BOT soul|user|memory|config|profile|registry
+  bot skills BOT list|add DIR [--category C]|rm SKILL|edit SKILL|hermes ARGS...
+  bot group list | set BOT GROUP | rename OLD NEW
+  bot enable|disable BOT
+  bot sandbox BOT status|lock|unlock [--for DUR]|toggle|ensure|reset
+  bot desktop BOT start|stop|restart|status|view|ports
+  bot matrix status | add BOT [--create] | off BOT
+  bot doctor [BOT]   bot apply [BOT]   bot orphans [list|archive PROFILE]
+  bot migrate [--dry-run|--write] [--force]    adopt existing Hermes profiles
+  bot migrate-ids [--plan]                     plan moving legacy name-ids to opaque ids
+  bot export [BOT...] [--out DIR]   bot import DIR [--replace] [--provision]
+  bot menu | waybar | rows | services | lock-all | ports BOT | resolve NAME | version
+Global: --dry-run  --yes
+EOF
+}
+main() {
+  local args=() a; for a in "$@"; do case "$a" in --dry-run|-n) DRY=1; args+=("$a");; --yes|-y) YES=1;; *) args+=("$a");; esac; done
+  set -- "${args[@]+"${args[@]}"}"
+  load_host
+  local c=${1:-help}; shift || true
+  # --dry-run is consumed globally except where a subcommand parses it itself
+  if [ "$c" != migrate ]; then local b=(); for a in "$@"; do [ "$a" = --dry-run ] || [ "$a" = -n ] || b+=("$a"); done; set -- "${b[@]+"${b[@]}"}"; fi
+  [ -d "$REG" ] || { case "$c" in help|-h|--help|version) ;; *) mkdir -p "$REG" && chmod 700 "$CFG" "$REG";; esac; }
+  case "$c" in
+    list|ls) cmd_list "$@";; show|get) cmd_show "$@";; ports) cmd_ports "$@";; resolve) cmd_resolve "$@";;
+    create|new) cmd_create "$@";; provision) cmd_provision "$@";; delete|rm) cmd_delete "$@";; restore) cmd_restore "$@";;
+    rename) cmd_rename "$@";; edit) cmd_edit "$@";; skills) cmd_skills "$@";; group) cmd_group "$@";;
+    enable|disable) cmd_enable "$c" "$@";; sandbox) cmd_sandbox "$@";; desktop) cmd_desktop "$@";; matrix) cmd_matrix "$@";;
+    doctor) cmd_doctor "$@";; apply) cmd_apply "$@";; orphans) cmd_orphans "$@";;
+    migrate) cmd_migrate "$@";; migrate-ids) cmd_migrate_ids "$@";; export) cmd_export "$@";; import) cmd_import "$@";;
+    menu) cmd_menu;; waybar) cmd_waybar;; rows) cmd_rows;; services) cmd_services;; lock-all) cmd_lock_all;;
+    version|--version) echo "bot $BOT_VERSION";; help|-h|--help) usage;;
+    *) usage >&2; exit 2;;
+  esac
+}
+main "$@"

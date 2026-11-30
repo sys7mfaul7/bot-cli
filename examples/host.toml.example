@@ -1,0 +1,33 @@
+# bot-cli host config: copy to ~/.config/bots/host.toml (install.sh does this). Local only; never commit it.
+schema = 1
+host = "example-host"
+role = "runner"
+bots_root = "~/bots"
+hermes_home = "~/.hermes"
+pictures = "~/Pictures"
+template_bot = ""
+id_prefix = "bot-"
+waybar_signal = 15
+llm_signal = 14
+
+[ports]
+vnc_min = 5910
+vnc_max = 5949
+cdp_min = 9333
+cdp_max = 9372
+cdp_offset = 3423
+
+[cmd]
+hermes = "hermes"
+desktop = "bot-desktop"
+access = "bot-access"
+sandbox_exec = "bot-sandbox-exec"
+matrix_login = "bot-matrix-login"
+terminal = "foot"
+
+[matrix]
+server_name = ""
+lounge_config = ""
+
+[sync]
+manager = ""
