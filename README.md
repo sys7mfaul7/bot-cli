@@ -76,7 +76,9 @@ bot menu                              # bemenu picker: chat, desktop, access, ed
   the **local** image backend only: an OpenAI-style `/v1/images/generations` server such as
   stable-diffusion.cpp's sd-server, or ComfyUI with a workflow file. Non-local URLs are refused, prompts
   are kept safe for work, and if the backend is down bot-cli prints how to start it and exits.
-  Images are saved as `<id>_sdlocal_<date>_<time>_<hex>.png` in the bot's picture folder.
+  Every portrait prompt asks for a single subject (solo, one person only, head-and-shoulders)
+  and the negative prompt rejects twins, groups, split images and collages. Images are saved as
+  `<id>_sdlocal_<date>_<time>_<hex>.png` in the bot's picture folder.
 
 | Where the avatar goes | Now | Later |
 |---|---|---|

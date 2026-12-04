@@ -157,6 +157,7 @@ chk "matrix avatar needs a terminal" '"$B" matrix avatar "$fid" </dev/null 2>&1 
 chk "appearance refuses NSFW" '"$B" appearance "$fid" --prompt "nude beach" 2>&1 | grep -q "not safe for work"'
 out=$("$B" appearance "$fid" --example 2 --dry-run 2>&1)
 chk "appearance dry-run uses example + SFW" 'echo "$out" | grep -q "workbench" && echo "$out" | grep -q "safe for work" && echo "$out" | grep -q "a friendly adult woman"'
+chk "appearance dry-run asks for one person and rejects twins" 'echo "$out" | grep -q "one person only" && echo "$out" | grep -q "solo" && echo "$out" | grep -q "a single subject" && echo "$out" | grep -q "two people" && echo "$out" | grep -q "twins"'
 chk "appearance discovers backend from config" 'echo "$out" | grep -q "config.yaml image_gen"'
 sed -i 's|^url = .*|url = "https://images.example.com/v1"|' "$HT"
 chk "appearance refuses non-local" '"$B" appearance "$fid" --example 1 2>&1 | grep -q "not local"'
@@ -169,7 +170,7 @@ if command -v python3 >/dev/null && command -v curl >/dev/null; then
   sed -i "s|^url = .*|url = \"http://127.0.0.1:$MP/v1\"|" "$HT"
   "$B" appearance "$fid" --prompt "short curly hair, green scarf" --moods --seed 42 >"$T/gen.txt" 2>&1 || no "appearance run: $(tail -3 "$T/gen.txt")"
   chk "appearance saved <id>_sdlocal_ portrait" 'ls "$HOME/Pictures/$fid/" | grep -Eq "^${fid}_sdlocal_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}\.png$"'
-  chk "request is SFW with negative prompt + seed" 'grep -q "safe for work" "$T/req.log" && grep -q "negative_prompt" "$T/req.log" && grep -q "\\\\\"seed\\\\\": 42" "$T/req.log"'
+  chk "request is SFW with negative prompt + seed" 'grep -q "safe for work" "$T/req.log" && grep -q "negative_prompt" "$T/req.log" && grep -q "\\\\\"seed\\\\\": 42" "$T/req.log" && grep -q "one person only" "$T/req.log" && grep -q "twins" "$T/req.log"'
   chk "moods replaced generic, kept custom" '! same "$HOME/Pictures/$fid/moods/tender.png" "$ROOT/avatars/generic/feminine/moods/tender.png" && same "$T/custom.png" "$HOME/Pictures/$fid/moods/sad.png" && ls "$HOME/Pictures/$fid/moods/_sdlocal/"*/sad.png >/dev/null'
   chk "appearance recorded" '[ "$("$B" show "$fid" ui.appearance_seed)" = 42 ]'
   # ComfyUI path

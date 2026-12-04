@@ -468,8 +468,10 @@ cmd_avatar() {
 
 # ---------------------------------------------------------------- appearance (local image backend only)
 NSFW_RE='(^|[^a-z])(nsfw|nude|nudes|nudity|naked|topless|bottomless|lingerie|underwear|bikini|explicit|erotic|sexy|sexual|sex|porn|porno|fetish|bdsm|aroused|orgasm|genitals?|nipples?|cleavage|seductive|gore|gory|blood|bloody|corpse)([^a-z]|$)'
+# Presence (library/presence: woman/man/person) names the subject; SOLO_POS keeps the frame to one person.
+SOLO_POS="solo, a single subject, one person only, head-and-shoulders portrait"
 SFW_POS="safe for work, fully clothed, tasteful, friendly, high quality"
-SFW_NEG="nsfw, nudity, nude, naked, cleavage, lingerie, underwear, suggestive, sexual, explicit, gore, blood, violence, weapon, text, watermark, logo, deformed, extra fingers"
+SFW_NEG="nsfw, nudity, nude, naked, cleavage, lingerie, underwear, suggestive, sexual, explicit, gore, blood, violence, weapon, text, watermark, logo, deformed, extra fingers, two people, multiple people, twins, duplicate, clone, group, crowd, split image, collage, side by side"
 yaml_path() { # FILE a.b.c -> scalar value of a nested block-YAML key (first match)
   awk -v want="$2" '
     /^[ \t]*#/ || /^[ \t]*$/ {next}
@@ -547,7 +549,7 @@ cmd_appearance() {
   [ -n "$prompt" ] && base="${base:+$base, }$prompt"
   printf '%s' "$base" | tr 'A-Z' 'a-z' | grep -Eq "$NSFW_RE" && die "that prompt is not safe for work; bot appearance only makes SFW images"
   local pres pf; pf=$(lib_file presence "${R[persona.presence]:-neutral}") && pres=$(lib_field "$pf" appearance); pres=${pres:-a friendly adult person}
-  local pos="$pres, $base, $SFW_POS" neg="$SFW_NEG${H[image.negative]:+, ${H[image.negative]}}"
+  local pos="$pres, $SOLO_POS, $base, $SFW_POS" neg="$SFW_NEG${H[image.negative]:+, ${H[image.negative]}}"
   [[ "$seed" =~ ^[0-9]+$ ]] || seed=$(( $(od -An -N4 -tu4 /dev/urandom | tr -d ' ') % 2147483647 ))
   size=${size:-${H[image.size]:-1024x1024}}; [[ "$size" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || die "--size must look like 1024x1024"
   img_backend; img_check_local
@@ -565,7 +567,7 @@ cmd_appearance() {
   R[ui.appearance_prompt]=$base; R[ui.appearance_seed]=$seed
   if [ $moods = 1 ]; then local m mo cur
     for m in "${MOODS[@]}"; do mo="$pd/${ch}_sdlocal_${stamp}_$(rand8)_$m.png"; info "  mood $m…"
-      img_gen "$pres, $base, $(mood_expr "$m"), $SFW_POS" "$neg" "$seed" "${H[image.mood_size]:-768x768}" "$mo" || { warn "  $m failed; skipped"; continue; }
+      img_gen "$pres, $SOLO_POS, $base, $(mood_expr "$m"), $SFW_POS" "$neg" "$seed" "${H[image.mood_size]:-768x768}" "$mo" || { warn "  $m failed; skipped"; continue; }
       cur=$(mood_file "$pd/moods" "$m") || cur=""
       if [ -z "$cur" ] || is_generic "$cur"; then [ -n "$cur" ] && [ "$cur" != "$pd/moods/$m.png" ] && retire_img "$cur"; place_img "$mo" "$pd/moods/$m.png"; info "    -> $pd/moods/$m.png"
       else mkdir -p "$pd/moods/_sdlocal/$stamp" && cp "$mo" "$pd/moods/_sdlocal/$stamp/$m.png"; info "    kept your $cur; new image in $pd/moods/_sdlocal/$stamp/"; fi
